@@ -243,3 +243,6 @@ litebox_runner_linux_on_windows_userland/tests/test-bins/*.hooked
 advisor/probes/**/*.bmp
 advisor/probes/**/*.log
 node_modules
+
+# gm run state and logs (never committed)
+runs/

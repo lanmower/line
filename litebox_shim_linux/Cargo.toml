@@ -28,17 +28,9 @@ litebox_util_log = { version = "0.1.0", path = "../litebox_util_log", features =
 libc = "0.2.177"
 tempfile = "3"
 
-# The unit tests need a concrete platform to run against. The platform is selected
-# by the build target so the tests can run on whichever userland platform matches
-# the host.
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-litebox_platform_linux_userland = { path = "../litebox_platform_linux_userland/", version = "0.1.0" }
-
+# The unit tests run against the Windows userland platform, the only platform left.
 [target.'cfg(target_os = "windows")'.dev-dependencies]
 litebox_platform_windows_userland = { path = "../litebox_platform_windows_userland/", version = "0.1.0" }
-
-[target.'cfg(target_vendor = "apple")'.dev-dependencies]
-litebox_platform_macos_userland = { path = "../litebox_platform_macos_userland/", version = "0.1.0" }
 
 [lints]
 workspace = true

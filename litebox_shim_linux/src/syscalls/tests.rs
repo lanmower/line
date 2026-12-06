@@ -12,14 +12,6 @@ extern crate std;
 const TEST_TAR_FILE: &[u8] = include_bytes!("../../../litebox/src/fs/test.tar");
 
 /// The concrete platform used by the shim's unit tests.
-///
-/// This is selected by the build target so the tests can run against whichever
-/// userland platform matches the host (Linux or Windows) rather than being
-/// hard-wired to one.
-#[cfg(target_os = "linux")]
-pub(crate) use litebox_platform_linux_userland::LinuxUserland as TestPlatform;
-#[cfg(target_vendor = "apple")]
-pub(crate) use litebox_platform_macos_userland::MacOsUserland as TestPlatform;
 #[cfg(target_os = "windows")]
 pub(crate) use litebox_platform_windows_userland::WindowsUserland as TestPlatform;
 
@@ -27,16 +19,8 @@ pub(crate) use litebox_platform_windows_userland::WindowsUserland as TestPlatfor
 pub(crate) fn test_platform(tun_device_name: Option<&str>) -> &'static TestPlatform {
     static PLATFORM: std::sync::OnceLock<&'static TestPlatform> = std::sync::OnceLock::new();
     PLATFORM.get_or_init(|| {
-        // The Linux and macOS userland platforms take a tun device name; Windows does not.
-        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
-        {
-            TestPlatform::new(tun_device_name)
-        }
-        #[cfg(target_os = "windows")]
-        {
-            let _ = tun_device_name;
-            TestPlatform::new()
-        }
+        let _ = tun_device_name;
+        TestPlatform::new()
     })
 }
 
