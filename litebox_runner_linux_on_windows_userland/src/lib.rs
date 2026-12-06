@@ -192,19 +192,6 @@ struct MmappedFile {
 /// `Box<dyn Any + Send>` as handed back by `std::panic::catch_unwind`), for logging -- used by
 /// the `net_worker` loops' own panic recovery (see their doc comments for why a panic there must
 /// be caught rather than allowed to kill the thread).
-/// Reads a per-fork inheritance spec and removes it from this process's environment: the variable
-/// describes only THIS child's carried fds, and a later `CreateProcessW` inherits the whole
-/// environment, so a leftover spec would be replayed over the grandchild's real fds (a pty stdin
-/// replaced by the parent's stale stdin pipe).
-fn take_fork_env(name: &str) -> Option<std::ffi::OsString> {
-    let value = std::env::var_os(name);
-    if value.is_some() {
-        // SAFETY: called during single-threaded child bootstrap, before guest threads exist.
-        unsafe { std::env::remove_var(name) };
-    }
-    value
-}
-
 fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
     if let Some(s) = payload.downcast_ref::<&str>() {
         (*s).to_string()
