@@ -4,46 +4,29 @@ Phase A records each change with the witness that proves it and the red check th
 the change is wrong. Phase B runs every witness once on the final tree, fixes failures, and
 pushes once.
 
-## Phase B results (gate audit, tree `8669f4be` + witness fixes)
-
-- `bash -n` on `scripts/gate-window.sh`, `scripts/check-gate-guard.sh`,
-  `scripts/check-goal-docs.sh`: PASS.
-- `bash scripts/check-goal-docs.sh`: PASS (`DOCS_RC=0`), including the new `CACHED`,
-  `GATE_TREE`, `GATE_RERUN_REASON` and `litebox-smoke.*34001d81` requires.
-- `bash scripts/check-gate-guard.sh`: PASS 6/6 — cached pass row prints CACHED and queues
-  nothing; failed-only row blocks with exit 2; forced rerun records its reason and runs once;
-  the same label/tree after that run prints CACHED; the audited `litebox-smoke`/`34001d81` pair
-  prints CACHED without invoking a gate; the real gate prints CACHED without creating a ticket.
-- Real gate ledger unchanged (14 rows, `litebox-smoke`/`34001d81` still `(12, 79)` and `(0, 6)`),
-  no live gate tickets, no leftover processes.
-- Rows 3-10 were verified on `46b79af8`; the two gate-audit commits change only shell scripts and
-  docs, none of which those windows read, so they were not repeated.
-
-## Phase B results (tree `46b79af8`)
-
-- `scripts/check-goal-docs.sh`: PASS, including YAML parsing of all three release/pin workflows.
-- `litebox-final` gate window (`BUILD_DONE 0`, `TEST_DONE 0`, `CROSS_DONE 0`, `SMOKE_DONE 0`,
-  `FINAL_DONE 0`): release build, `cargo fmt --all -- --check`, clippy with `-D warnings`,
-  nextest 8/8, x86_64 and Windows cross checks, raw OCI smoke, cache provenance and rootless
-  published port `200`.
-- `litebox-live` exclusive gate window (`LIVE_DONE 0`): readiness measurement complete,
-  `status=NOT_READY`; exact numbers and the boot exception are in `docs/BENCHMARK.md`. The gap to
-  the under-5-second target is named, not hidden.
-- Gate history: 14 litebox windows, 677 s total run, longest 150 s.
-
-
 | # | Change | Witness | Red check |
 | --- | --- | --- | --- |
-| 1 | Goal clarification: `README.md`, `AGENTS.md`, `dist_tools/README*.md`, `docs/HISTORICAL.md`, historical banners, `scripts/check-goal-docs.sh` | `bash scripts/check-goal-docs.sh` | A stale active goal, a Docker-as-engine launcher, a moving image tag or an unmarked historical goal doc fails. |
-| 2 | Thin release: `release-linux.yml`, `release-windows-alpine.yml`, `webtop-base-image.yml`, `dist_tools/webtop-image.ref` | `bash scripts/check-goal-docs.sh` (YAML parse plus forbidden-step scan) | A packager build, `alpine-rootfs.tar`, ELF rewrite, generated entrypoint or floating tag in a release fails. |
-| 3 | Raw OCI library: `litebox_packager` (rustls, portable, raw layers + image config, no binary/mutators) | `cargo build --release -p litebox_runner_linux_userland`; raw `--oci-image` alpine smoke | Any rewritten ELF, flattened rootfs, materialized symlink or synthesized entrypoint fails. |
-| 4 | Linux runner raw `--oci-image`, `--publish`, image ENTRYPOINT/CMD/ENV, pid 1 | `cargo build --release -p litebox_runner_linux_userland`; raw OCI smoke booting the image's own `/init` | A rewritten ELF, a host-path program load on the OCI path, or a missing image ENV/ENTRYPOINT fails. |
-| 5 | Shared rootless gateway: `litebox_userspace_net`, Linux platform hooks, Windows parity wrapper | live `curl 127.0.0.1:<published>` against a guest HTTP server with no root/TUN | A TUN/root requirement, a Docker daemon dependency, or a refused published port fails. |
-| 6 | x86_64 SIGSYS as a guest-syscall trap; release seccomp never returns EINVAL | `cargo check -p litebox_platform_linux_userland --target x86_64-unknown-linux-gnu` | `SeccompAction::Errno` as the x86_64 release default, or no x86_64 SIGSYS guest dispatch, fails. |
-| 7 | Windows parity: raw `--oci-image`, image-config defaults, unchanged `--publish` | `cargo check -p litebox_runner_linux_on_windows_userland --target x86_64-pc-windows-gnu` | A rewritten-layer call on the Windows OCI path fails. |
-| 8 | Retire legacy launchers/benchmarks; add `tools/webtop/readiness.sh` | `bash scripts/check-goal-docs.sh`; benchmark run | A fixed sleep as readiness, an injected service, a patched image file or a pruned rootfs fails. |
-| 9 | Format, lint, tests | `cargo fmt --all -- --check`, `cargo clippy --all-targets --all-features -- -D warnings` on the changed crates, `cargo nextest run` on the changed crates | Any warning or failing test fails. |
-| 9a | Pre-existing botched merge repair (`litebox/src/net/mod.rs`, `litebox_shim_linux/src/syscalls/{file,net}.rs`, four Windows platform files) | `cargo fmt --all -- --check` parses every file; `cargo build --release -p litebox_runner_linux_userland` | A duplicated statement, missing delimiter or dangling API reference fails. |
-| 10 | End-to-end measurement on the final tree | `bash tools/webtop/readiness.sh` with exact wall time, peak RSS, image bytes, process count | A skipped live check, unexplained warning, flaky result or an unmeasured under-5-second claim fails. |
-| 11 | Guarded gate launcher `scripts/gate-window.sh` | `bash scripts/check-gate-guard.sh` | A passing label/tree that queues again, a failed label/tree that reruns without a reason, or a missing `<PART>_DONE` line fails. |
-| 12 | Gate audit record and rules: `docs/GATE-AUDIT.md`, `AGENTS.md`, `scripts/check-goal-docs.sh` | `bash scripts/check-goal-docs.sh`; `bash -n` on both new scripts | A missing CACHED/GATE_TREE contract, or a missing reason for the historical rerun, fails. |
+| 1 | Workspace reduced to the 12 members that the Windows runner and `litebox_presenter` reach (`Cargo.toml`). | `cargo metadata --format-version 1` lists exactly those 12 workspace members. | Listing any removed crate, or dropping a crate the runner depends on, fails. |
+| 2 | `Cargo.lock` pruned to the reduced graph (`cargo metadata`, online). 466 resolved packages. | `cargo metadata --locked --format-version 1` passes. | A stale lock fails `--locked` in `release-windows.yml`. |
+| 3 | Shim test platform is Windows-only (`litebox_shim_linux` dev-deps and `syscalls/tests.rs`). | `cargo check -p litebox_shim_linux --tests --target x86_64-pc-windows-gnu`. | A Linux or macOS platform path left in the shim fails to resolve. |
+| 4 | Runner entrypoint `main.rs` drops `--session-daemon`, `session` dispatch, wait4 and diagnostic-resume children, and the memcpy watch; keeps the fault watchdog. | `cargo build --release -p litebox_runner_linux_on_windows_userland --target x86_64-pc-windows-gnu`, then `--oci-image` smoke from `dist_tools/smoke-image.ref`. | A missing session/probe symbol or a boot regression fails the build or smoke. |
+| 5 | Runner `lib.rs` drops the `diag_process_fork_*` probe family (`LITEBOX_PROCESS_FORK` diagnostics, about 1,200 lines) and the `session_cli` module. | Same build as row 4; `grep -n diag_process_fork litebox_runner_linux_on_windows_userland/src/lib.rs` returns nothing. | Any remaining call into the probe family fails to compile. |
+| 6 | Session daemon crate, terminal emulator crate and their dependency edge removed. | `cargo metadata` (row 1) plus the row 4 build. | A dangling `litebox_session_daemon` or `litebox_termemu` path fails resolution. |
+| 7 | Workspace removes every non-Windows platform, runner and LVBS/OP-TEE/SNP crate, `dev_*`, `advisor/`, `docs/` archive, `scripts/`, `tools/`, Linux release/CI workflows, governance files and `.figures`/`.vscode`/`.config`. | `git ls-files` shows only the paths in `README.md`; `.github/workflows` has only `release-windows.yml`. | Any remaining Linux or OP-TEE path, or a workflow that builds a deleted crate, fails. |
+| 8 | `release-windows.yml` remains the only workflow and still uses `--locked`, the pinned ref, and the `smoke-image.ref` smoke. | `python3 -c` YAML parse of `.github/workflows/release-windows.yml`; grep for `@sha256:` in both refs. | A moving tag or a deleted-crate build step fails. |
+
+## Not yet done (next pass, needs Phase B compile to verify)
+
+- `litebox_runner_linux_on_windows_userland/src/lib.rs`: writable-layer export and resume
+  (`--export-writable-layer`, `--resume-from`, `ADOPTED_*`, `merge_pieces`, `import_writable_layer`,
+  about 550 lines). It is entangled with the cross-process fork exporter, so it is cut together
+  with that fork path, not alone.
+- `--pty-mode` flag and its runner branch (session-daemon guest half).
+- `litebox_platform_windows_userland`: about 16k lines in `lib.rs` plus `fork_verify.rs`,
+  `ctxwatch.rs`, `lazy_fork_commit.rs`, `process_fork.rs` (about 5.8k lines), `presentation.rs`,
+  `xproc_sync.rs`, `lazy_file_map.rs`, `idle_trim.rs`, `spill.rs`. About 1,000 `LITEBOX_DIAG_*`,
+  `*_OFF` and trace toggles across the platform, shim and runner. Removing them changes live code
+  paths and needs compiler feedback per module.
+- `litebox_shim_linux`: the `diag` module, strace summary, `drm`/`dri` trace hooks, and the
+  `alarm_fallback` feature, if no path uses it.
+- Stale comments that name deleted probes or the session daemon in `litebox_runner_linux_on_windows_userland/src/lib.rs`.
