@@ -1686,19 +1686,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "linux-raw-sys"
-version = "0.4.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d26c52dbd32dccf2d10cac7725f8eae5296885fb5703b261f7d0a0739ec807ab"
-
-[[package]]
-name = "linux-raw-sys"
-version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df1d3c3b53da64cf5760482273a98e575c651a67eec7f77df96b5b642de8f039"
-
-[[package]]
-name = "litebox"
+name = "line"
 version = "0.1.0"
 dependencies = [
  "arrayvec",
@@ -1706,7 +1694,7 @@ dependencies = [
  "buddy_system_allocator",
  "either",
  "hashbrown 0.15.5",
- "litebox_util_log",
+ "line_util_log",
  "rangemap",
  "ringbuf",
  "slabmalloc",
@@ -1721,22 +1709,22 @@ dependencies = [
 ]
 
 [[package]]
-name = "litebox_common_linux"
+name = "line_common_linux"
 version = "0.1.0"
 dependencies = [
  "bitflags 2.13.1",
  "cfg-if",
  "elf",
  "int-enum",
- "litebox",
- "litebox_util_log",
+ "line",
+ "line_util_log",
  "syscalls",
  "thiserror 2.0.17",
  "zerocopy",
 ]
 
 [[package]]
-name = "litebox_packager"
+name = "line_packager"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -1752,15 +1740,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "litebox_platform_windows_userland"
+name = "line_platform_windows_userland"
 version = "0.1.0"
 dependencies = [
  "getrandom 0.3.4",
  "iced-x86",
- "litebox",
- "litebox_common_linux",
- "litebox_userspace_net",
- "litebox_util_log",
+ "line",
+ "line_common_linux",
+ "line_userspace_net",
+ "line_util_log",
  "pollster",
  "wgpu",
  "windows-sys 0.60.2",
@@ -1769,35 +1757,35 @@ dependencies = [
 ]
 
 [[package]]
-name = "litebox_presenter"
+name = "line_presenter"
 version = "0.1.0"
 dependencies = [
- "litebox_common_linux",
- "litebox_platform_windows_userland",
- "litebox_presenter_protocol",
+ "line_common_linux",
+ "line_platform_windows_userland",
+ "line_presenter_protocol",
  "windows-sys 0.60.2",
 ]
 
 [[package]]
-name = "litebox_presenter_protocol"
+name = "line_presenter_protocol"
 version = "0.1.0"
 dependencies = [
  "windows-sys 0.60.2",
 ]
 
 [[package]]
-name = "litebox_runner_linux_on_windows_userland"
+name = "line_runner_linux_on_windows_userland"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
- "litebox",
- "litebox_common_linux",
- "litebox_packager",
- "litebox_platform_windows_userland",
- "litebox_presenter_protocol",
- "litebox_shim_linux",
- "litebox_util_log",
+ "line",
+ "line_common_linux",
+ "line_packager",
+ "line_platform_windows_userland",
+ "line_presenter_protocol",
+ "line_shim_linux",
+ "line_util_log",
  "memmap2",
  "tar",
  "tracing-subscriber",
@@ -1805,18 +1793,18 @@ dependencies = [
 ]
 
 [[package]]
-name = "litebox_shim_linux"
+name = "line_shim_linux"
 version = "0.1.0"
 dependencies = [
  "arrayvec",
  "bitflags 2.13.1",
  "bitvec",
  "libc",
- "litebox",
- "litebox_common_linux",
- "litebox_platform_windows_userland",
- "litebox_syscall_rewriter",
- "litebox_util_log",
+ "line",
+ "line_common_linux",
+ "line_platform_windows_userland",
+ "line_syscall_rewriter",
+ "line_util_log",
  "object",
  "once_cell",
  "ringbuf",
@@ -1829,7 +1817,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "litebox_syscall_rewriter"
+name = "line_syscall_rewriter"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -1844,34 +1832,46 @@ dependencies = [
 ]
 
 [[package]]
-name = "litebox_userspace_net"
+name = "line_userspace_net"
 version = "0.1.0"
 dependencies = [
- "litebox",
- "litebox_util_log",
+ "line",
+ "line_util_log",
  "smoltcp",
  "socket2",
 ]
 
 [[package]]
-name = "litebox_util_log"
+name = "line_util_log"
 version = "0.1.0"
 dependencies = [
  "env_logger",
- "litebox_util_log_macros",
+ "line_util_log_macros",
  "log",
  "tracing",
  "tracing-subscriber",
 ]
 
 [[package]]
-name = "litebox_util_log_macros"
+name = "line_util_log_macros"
 version = "0.1.0"
 dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.106",
 ]
+
+[[package]]
+name = "linux-raw-sys"
+version = "0.4.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d26c52dbd32dccf2d10cac7725f8eae5296885fb5703b261f7d0a0739ec807ab"
+
+[[package]]
+name = "linux-raw-sys"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df1d3c3b53da64cf5760482273a98e575c651a67eec7f77df96b5b642de8f039"
 
 [[package]]
 name = "litemap"

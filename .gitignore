@@ -202,17 +202,17 @@ dev_bench/unixbench/*.zip
 .agentplug/
 .wfgyxfce-*.ps1
 
-### On-disk cache of rewritten OCI layers (litebox_packager::oci::cache) --
+### On-disk cache of rewritten OCI layers (line_packager::oci::cache) --
 ### keyed by (layer_digest, rewriter_version); safe to delete any time, a
 ### repeat boot just re-pulls+re-rewrites and repopulates it ###
-/.litebox-cache/
+/.line-cache/
 
 ### Stray local build/test artifacts (not committed products) ###
 target-myfork/
 alpine-fresh-test.tar
 
 ### Test-generated artifacts ###
-litebox_runner_linux_on_windows_userland/tests/test-bins/*.hooked
+line_runner_linux_on_windows_userland/tests/test-bins/*.hooked
 
 ### Local repro/debug scratch (packaged rootfs tarballs, gdb investigation sessions) ###
 /alpine-rootfs.tar
@@ -222,7 +222,7 @@ litebox_runner_linux_on_windows_userland/tests/test-bins/*.hooked
 /pass_*.log
 /pass_*.txt
 /pass*.png
-/litebox_frame_dump_*.bmp
+/line_frame_dump_*.bmp
 /frame_dump/
 /overlay*/
 

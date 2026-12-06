@@ -52,13 +52,13 @@ jobs:
           key: release-windows-runner
 
       - name: Build runner (release, locked)
-        run: cargo build --locked --release -p litebox_runner_linux_on_windows_userland
+        run: cargo build --locked --release -p line_runner_linux_on_windows_userland
 
       - name: Raw OCI smoke (unmodified layers, no rewriting)
         shell: pwsh
         run: |
           $smokeRef = (Get-Content dist_tools\smoke-image.ref).Trim()
-          $output = & .\target\release\litebox_runner_linux_on_windows_userland.exe --oci-image $smokeRef /bin/echo raw-oci-smoke-ok
+          $output = & .\target\release\line_runner_linux_on_windows_userland.exe --oci-image $smokeRef /bin/echo raw-oci-smoke-ok
           if ($LASTEXITCODE -ne 0) { throw "raw OCI smoke exited with $LASTEXITCODE" }
           if (-not ($output -match 'raw-oci-smoke-ok')) { throw "raw OCI smoke produced no marker: $output" }
           Write-Host $output
@@ -72,10 +72,10 @@ jobs:
       - name: Package zip and checksum
         shell: pwsh
         run: |
-          $name = "litebox-windows-webtop-$env:RELEASE_TAG"
+          $name = "line-windows-webtop-$env:RELEASE_TAG"
           $dir = Join-Path bundle $name
           New-Item -ItemType Directory -Force $dir | Out-Null
-          Copy-Item target\release\litebox_runner_linux_on_windows_userland.exe, `
+          Copy-Item target\release\line_runner_linux_on_windows_userland.exe, `
                     dist_tools\webtop-image.ref, dist_tools\run-webtop.ps1, `
                     dist_tools\run-webtop.cmd, dist_tools\README.md $dir
           Compress-Archive -Path $dir -DestinationPath "$name.zip"
@@ -88,7 +88,7 @@ jobs:
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           files: |
-            litebox-windows-webtop-*.zip
-            litebox-windows-webtop-*.zip.sha256
+            line-windows-webtop-*.zip
+            line-windows-webtop-*.zip.sha256
           generate_release_notes: true
           fail_on_unmatched_files: true
