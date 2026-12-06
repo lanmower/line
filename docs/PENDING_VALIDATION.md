@@ -30,3 +30,4 @@ pushes once.
 - `litebox_shim_linux`: the `diag` module, strace summary, `drm`/`dri` trace hooks, and the
   `alarm_fallback` feature, if no path uses it.
 - Stale comments that name deleted probes or the session daemon in `litebox_runner_linux_on_windows_userland/src/lib.rs`.
+| 9 | One-click release: `release-windows.yml` takes a `tag` input on `workflow_dispatch` (also `v*` tag pushes), validates it, builds with `--locked`, runs the raw OCI smoke and the digest check, packages `litebox-windows-webtop-<tag>.zip` with a `.sha256`, and publishes it with generated notes. | YAML parse (done, PASS); a `workflow_dispatch` run with tag `v0.0.0-test` produces a release with both assets. | A bad tag, a missing asset or a failed smoke fails the run before any release is created. |

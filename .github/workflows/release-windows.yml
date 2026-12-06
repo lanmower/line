@@ -1,70 +1,94 @@
 name: Release Windows runner
 
+# One click: Actions -> Release Windows runner -> Run workflow -> enter a tag such as v0.2.0.
+# A pushed `v*` tag also publishes. The release holds one zip (runner, pinned image reference,
+# launchers, README) and a SHA-256 file for it.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to create, for example v0.2.0"
+        required: true
+        type: string
+  push:
+    tags:
+      - "v*"
+
 permissions:
   contents: write
 
-on:
-  push:
-    branches:
-      - main
-    tags:
-      - "v*"
-  workflow_dispatch:
-
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref || github.run_id }}
-  cancel-in-progress: true
+  group: release-windows-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
+  RUSTFLAGS: -Dwarnings
 
 jobs:
-  build:
-    name: Build thin runner and smoke test raw OCI
+  release:
+    name: Build, smoke-test and publish
     runs-on: windows-latest
     env:
-      RUSTFLAGS: -Dwarnings
+      RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
     steps:
       - name: Check out repo
         uses: actions/checkout@v6
-      - name: Set up Rust
+
+      - name: Validate release tag
+        shell: pwsh
         run: |
-          rustup toolchain install $(awk -F'"' '/channel/{print $2}' rust-toolchain.toml) --profile minimal --no-self-update
+          if ($env:RELEASE_TAG -notmatch '^v\d+\.\d+\.\d+([-.][0-9A-Za-z.-]+)?$') {
+            throw "tag '$env:RELEASE_TAG' must look like v1.2.3"
+          }
+
+      - name: Set up Rust
+        shell: bash
+        run: rustup toolchain install "$(awk -F'"' '/channel/{print $2}' rust-toolchain.toml)" --profile minimal --no-self-update
+
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-windows-runner
-      - name: Build litebox_runner_linux_on_windows_userland (release)
+
+      - name: Build runner (release, locked)
         run: cargo build --locked --release -p litebox_runner_linux_on_windows_userland
+
       - name: Raw OCI smoke (unmodified layers, no rewriting)
         shell: pwsh
         run: |
-          $smokeRef = Get-Content dist_tools\smoke-image.ref
+          $smokeRef = (Get-Content dist_tools\smoke-image.ref).Trim()
           $output = & .\target\release\litebox_runner_linux_on_windows_userland.exe --oci-image $smokeRef /bin/echo raw-oci-smoke-ok
           if ($LASTEXITCODE -ne 0) { throw "raw OCI smoke exited with $LASTEXITCODE" }
           if (-not ($output -match 'raw-oci-smoke-ok')) { throw "raw OCI smoke produced no marker: $output" }
           Write-Host $output
+
       - name: Verify the image reference is digest-pinned
         shell: pwsh
         run: |
-          $ref = Get-Content dist_tools\webtop-image.ref
+          $ref = (Get-Content dist_tools\webtop-image.ref).Trim()
           if ($ref -notmatch '^docker\.io/linuxserver/webtop@sha256:[0-9a-f]{64}$') { throw "moving image tag: $ref" }
-      - name: Assemble thin bundle
+
+      - name: Package zip and checksum
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force bundle | Out-Null
-          Copy-Item target\release\litebox_runner_linux_on_windows_userland.exe bundle\
-          Copy-Item dist_tools\webtop-image.ref, dist_tools\smoke-image.ref, dist_tools\run-webtop.ps1, dist_tools\run-webtop.cmd bundle\
-          Copy-Item dist_tools\README.md bundle\README.md
-          Compress-Archive -Path bundle\* -DestinationPath litebox-windows-webtop.zip
-      - name: Upload bundle artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: litebox-windows-webtop
-          path: litebox-windows-webtop.zip
-          if-no-files-found: error
+          $name = "litebox-windows-webtop-$env:RELEASE_TAG"
+          $dir = Join-Path bundle $name
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          Copy-Item target\release\litebox_runner_linux_on_windows_userland.exe, `
+                    dist_tools\webtop-image.ref, dist_tools\run-webtop.ps1, `
+                    dist_tools\run-webtop.cmd, dist_tools\README.md $dir
+          Compress-Archive -Path $dir -DestinationPath "$name.zip"
+          $hash = (Get-FileHash "$name.zip" -Algorithm SHA256).Hash.ToLower()
+          Set-Content -Path "$name.zip.sha256" -Value "$hash  $name.zip"
+          Get-ChildItem "$name.zip*" | Format-Table Name, Length
+
       - name: Publish GitHub release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: litebox-windows-webtop.zip
+          tag_name: ${{ env.RELEASE_TAG }}
+          files: |
+            litebox-windows-webtop-*.zip
+            litebox-windows-webtop-*.zip.sha256
           generate_release_notes: true
+          fail_on_unmatched_files: true
