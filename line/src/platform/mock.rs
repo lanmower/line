@@ -1,14 +1,8 @@
-// Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
-
-//! Crate-local test-only mock platform for easily running tests in the various modules.
-
 #![expect(
     unused_variables,
     reason = "mock platform might ignore some parts / not yet implement them"
 )]
 
-// Pull in `std` for the test-only world, so that we have a nicer/easier time writing tests
 extern crate std;
 
 use core::sync::atomic::AtomicU32;
@@ -19,18 +13,6 @@ use std::vec::Vec;
 
 use super::*;
 
-/// A mock platform that is a [`platform::Provider`](Provider), useful purely for testing within
-/// this crate.
-///
-/// Some great features of this mock platform are:
-///
-/// - Full determinism
-///   + time moves at one millisecond per "now" call
-///   + IP packets are placed into a deterministic ring buffer and spin back around
-/// - Debuging output goes to stderr
-/// - Can pre-fill stdin and check stdout easily between invocations (see [`Self::stdin_queue`],
-///   [`Self::stdout_queue`], and [`Self::stderr_queue`])
-/// - It will not mock you for using it during tests
 pub(crate) struct MockPlatform {
     current_time: AtomicU64,
     ip_packets: RwLock<VecDeque<Vec<u8>>>,
@@ -38,16 +20,11 @@ pub(crate) struct MockPlatform {
     pub(crate) stdin_queue: RwLock<VecDeque<Vec<u8>>>,
     pub(crate) stdout_queue: RwLock<VecDeque<Vec<u8>>>,
     pub(crate) stderr_queue: RwLock<VecDeque<Vec<u8>>>,
-    /// Pids [`SystemInfoProvider::is_process_alive`] must answer `false` for, so a test can drive
-    /// a liveness-based reclaim path (a referent that died without closing). Empty unless a test
-    /// calls [`Self::mark_dead`], so every other test keeps the trait default's "assume alive".
     dead_pids: RwLock<Vec<u32>>,
 }
 
 impl MockPlatform {
     pub(crate) fn new() -> &'static Self {
-        //  Since this is used entirely for tests, leaking a bit of memory is perfectly fine in
-        //  order to give ourselves a statically lived platform easily.
         alloc::boxed::Box::leak(alloc::boxed::Box::new(MockPlatform {
             current_time: AtomicU64::new(0),
             ip_packets: RwLock::new(VecDeque::new()),
@@ -61,7 +38,6 @@ impl MockPlatform {
         }))
     }
 
-    /// Records `pid` as no longer alive, for the tests that need a dead referent.
     pub(crate) fn mark_dead(&self, pid: u32) {
         self.dead_pids.write().unwrap().push(pid);
     }
@@ -95,15 +71,9 @@ impl MockRawMutex {
         val: u32,
         timeout: Option<core::time::Duration>,
     ) -> Result<UnblockedOrTimedOut, ImmediatelyWokenUp> {
-        // Before we can lose any wake-ups, we go and set the number blocked incremented by one.
         self.internal_state.write().unwrap().number_blocked += 1;
 
-        // We then immediately wake up (without triggering anything else) if we can clearly see that
-        // the value is different.
         if self.inner.load(core::sync::atomic::Ordering::SeqCst) != val {
-            // We do need to make sure we reset the state, importantly, making sure that if a waker
-            // showed up along the way, we actually reset that waker count by one, so we are not
-            // leaving it impossible for wakers to handle things later.
             let mut internal_state = self.internal_state.write().unwrap();
             internal_state.number_blocked -= 1;
             if internal_state.number_to_wake_up > 0 {
@@ -112,13 +82,8 @@ impl MockRawMutex {
             return Err(ImmediatelyWokenUp);
         }
 
-        // Track some initial information.
         let start = std::time::Instant::now();
 
-        // We'll be looping unless we find a good reason to exit out of the loop, either due to a
-        // wake-up or a time-out. We do a singular (only as a one-off) check for the
-        // immediate-wake-up purely as an optimization, but otherwise, the only way to exit this
-        // loop is to actually hit an `Ok` state out for this function.
         loop {
             core::hint::spin_loop();
 
@@ -126,7 +91,6 @@ impl MockRawMutex {
                 None => None,
                 Some(timeout) => match timeout.checked_sub(start.elapsed()) {
                     None => {
-                        // Leave the waiter count as if this thread had never blocked.
                         self.internal_state.write().unwrap().number_blocked -= 1;
                         break Ok(UnblockedOrTimedOut::TimedOut);
                     }
@@ -134,17 +98,13 @@ impl MockRawMutex {
                 },
             };
 
-            // Fast-path check first
             if self.internal_state.read().unwrap().number_to_wake_up == 0 {
                 continue;
             }
 
-            // Seems like there may actually be stuff to wake up. We re-lock writably.
             let mut internal_state = self.internal_state.write().unwrap();
 
-            // Now we can actually check and do things without anyone else interfering.
             if internal_state.number_to_wake_up == 0 {
-                // Seems like someone else picked it up before us, go back to blocking
                 continue;
             }
 
@@ -166,7 +126,6 @@ impl RawMutex for MockRawMutex {
         let mut internal_state = loop {
             let internal_state = self.internal_state.write().unwrap();
             if internal_state.number_to_wake_up > 0 {
-                // Someone is already waking things up right now, let us not mess with it, and wait for our turn.
                 drop(internal_state);
                 continue;
             }
@@ -174,9 +133,8 @@ impl RawMutex for MockRawMutex {
         };
         let num_to_wake_up = internal_state.number_blocked.min(n);
         internal_state.number_to_wake_up = num_to_wake_up;
-        drop(internal_state); // actually allow the blocked things to wake up
+        drop(internal_state);
 
-        // we assume everyone we requested will actually wake up
         num_to_wake_up
     }
 
@@ -201,9 +159,6 @@ impl RawMutexProvider for MockPlatform {
     type RawMutex = MockRawMutex;
 }
 
-/// Test-only platform: no cross-process fork exists here at all, so this is the trivial,
-/// always-correct "construct fresh" default -- see
-/// [`crate::platform::SharedKernelStateProvider`]'s own doc comment.
 impl crate::platform::SharedKernelStateProvider for MockPlatform {
     type Handle<T: Send + Sync + 'static> = alloc::sync::Arc<T>;
 
@@ -309,13 +264,6 @@ impl ArchSpecificProvider for MockPlatform {
     }
 }
 
-// `Network`'s methods are bounded on this, so the crate's own `net` tests cannot even name
-// `Network::new` without it. Only the two methods with no default are implemented: every other
-// one keeps its default, which is exactly what `LinuxUserland` does (it overrides only
-// `get_syscall_entry_point`/`memory_info_kb`/`env_flag`/`env_value`/`get_vdso_address`), so a
-// mock-platform test exercises the same code paths as the real Linux platform rather than a
-// mock-only variant. In particular `current_pid()` stays `0` ("unknown", callers decline to act)
-// and `is_process_alive()` stays `true` except for a pid a test named with `mark_dead`.
 impl SystemInfoProvider for MockPlatform {
     fn get_syscall_entry_point(&self) -> usize {
         0
@@ -368,8 +316,6 @@ impl StdioProvider for MockPlatform {
     }
 
     fn stdin_ready(&self) -> bool {
-        // The mock's stdin is an in-memory queue that `read_from_stdin` never blocks on (it
-        // either pops a queued chunk or immediately reports `Closed`), so it is always ready.
         true
     }
 }

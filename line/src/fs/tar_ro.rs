@@ -1,29 +1,3 @@
-// Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
-
-//! A read-only tar-backed file system.
-//!
-//! ```txt
-//!                  __
-//!                 / /
-//!                / /
-//!               / /
-//!     ================
-//!     |       / /    |
-//!     |______/_/_____|
-//!     \              /
-//!      |            |
-//!      |            |
-//!      \            /
-//!       |          |
-//!       |  O  O  O |
-//!        \O O O O /
-//!        | O O O O|
-//!        |________|
-//!
-//! Taro Milk Tea, Tapioca Bubbles, 50% Sugar, No Ice.
-//! ```
-
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::Range;
@@ -41,17 +15,13 @@ use super::{
     inode_allocator::InodeAllocator,
 };
 
-/// Block size for file system I/O operations
-// TODO(jayb): Determine appropriate block size
 const BLOCK_SIZE: usize = 0;
 
-/// A [`super::backend::Backend`] that stores all files in-memory, via a read-only `.tar` file.
 pub struct TarRo {
     tar_index: TarIndex,
 }
 
 impl TarRo {
-    /// Construct a tar backend using a caller-provided inode allocator.
     #[must_use]
     pub fn new(
         tar_data: alloc::borrow::Cow<'static, [u8]>,
@@ -60,10 +30,6 @@ impl TarRo {
         Self::from_layers(alloc::vec![tar_data], inode_allocator)
     }
 
-    /// Construct a tar backend from multiple OCI-style layer tars, applied bottom-to-top
-    /// (`layers[0]` is the base layer, `layers[last]` the topmost). A later layer's whiteouts --
-    /// `.wh.<name>` (delete one sibling entry) and `.wh..wh..opq` (clear every pre-existing entry
-    /// under its own parent) -- are applied against everything earlier layers indexed.
     #[must_use]
     pub fn from_layers(
         layers: Vec<alloc::borrow::Cow<'static, [u8]>>,
@@ -74,16 +40,11 @@ impl TarRo {
         }
     }
 
-    /// The flat, position-independent form of this backend's directory index. Persist it and
-    /// hand it back to [`Self::from_flat_index`] (typically as a read-only file mapping) so other
-    /// processes look files up directly in the shared bytes instead of rebuilding a tree.
     #[must_use]
     pub fn flat_index(&self) -> &[u8] {
         &self.tar_index.flat
     }
 
-    /// Adopt a [`Self::flat_index`] previously produced for the SAME `layers`. `None` when the
-    /// bytes are not a well-formed flat index (see [`is_flat_index`]).
     #[must_use]
     pub fn from_flat_index(
         layers: Vec<alloc::borrow::Cow<'static, [u8]>>,
@@ -98,12 +59,10 @@ impl TarRo {
 
 impl super::backend::private::Sealed for TarRo {}
 
-/// Directory handle
 #[derive(Clone)]
 pub struct TarRoDirHandle {
     idx: usize,
 }
-/// File handle
 #[derive(Clone)]
 pub struct TarRoFileHandle {
     idx: usize,
@@ -186,8 +145,6 @@ impl super::backend::Backend for TarRo {
             .child(dir.idx, name)
             .ok_or(OpenError::PathError(PathError::NoSuchFileOrDirectory))?;
         let IndexedChild::File(file_idx) = child else {
-            // A symlink reaching here means `O_NOFOLLOW`, where Linux returns ELOOP rather than
-            // this generic error -- see gm mutable fs-tarro-nofollow-eloop-gap.
             return Err(OpenError::PathError(PathError::ComponentNotADirectory));
         };
         if flags.contains(OFlags::DIRECTORY) {
@@ -253,10 +210,6 @@ impl super::backend::Backend for TarRo {
         Err(WriteError::NotForWriting)
     }
 
-    /// Exposes a file's bytes as a `'static` slice for `try_allocate_cow_pages`. Only a
-    /// `Cow::Borrowed` layer (a host-mmapped tar handed in uncopied) can yield one; `Cow::Owned`
-    /// must keep returning `None`, and returning `None` for both costs every tar-backed exec the
-    /// CoW-mmap fast path -- see gm mutable fs-tarro-static-backing-cow.
     fn get_static_backing_data(&self, h: &FileHandle) -> Option<&'static [u8]> {
         let idx = h.get_typed::<Self>().idx;
         let file = self.tar_index.file(idx);
@@ -417,25 +370,19 @@ impl super::backend::Backend for TarRo {
     }
 }
 
-/// An empty tar file to support an empty file system.
 pub const EMPTY_TAR_FILE: &[u8] = &[0u8; 10240];
 
 struct IndexedFile {
-    /// Which layer's tar blob (index into `TarIndex::layers`) `data_range` refers into.
     layer_idx: usize,
     data_range: Range<usize>,
     mode: Mode,
     owner: UserInfo,
-    /// Modification time (seconds since the epoch) from the tar header; 0 when the index was
-    /// rebuilt from merged live entries, which do not carry it.
     mtime: i64,
 }
 
 struct IndexedDir {
     owner: Option<UserInfo>,
-    /// Modification time from the directory's own tar entry; 0 for implied directories.
     mtime: i64,
-    /// Permission bits from the directory's own tar entry; `None` for implied directories.
     mode: Option<Mode>,
     children: HashMap<String, IndexedChild>,
 }
@@ -541,15 +488,11 @@ impl FlatHeader {
     }
 }
 
-/// Whether `bytes` is a well-formed [`TarRo::flat_index`] image.
 #[must_use]
 pub fn is_flat_index(bytes: &[u8]) -> bool {
     FlatHeader::parse(bytes).is_some()
 }
 
-/// The read-only directory index, held as one flat byte image (fixed-size record tables plus a
-/// string blob, children sorted by name) that is read in place. The image has no pointers, so it
-/// can live in a file mapping shared by every process that serves the same layers.
 struct TarIndex {
     layers: Vec<alloc::borrow::Cow<'static, [u8]>>,
     flat: alloc::borrow::Cow<'static, [u8]>,
@@ -613,8 +556,6 @@ impl TarIndex {
         }
     }
 
-    // The on-disk mtime is the i64 bit pattern of a u64 field, and the data range is a u64 field
-    // read back as usize on the 64-bit hosts this runs on.
     #[allow(clippy::cast_possible_wrap, clippy::cast_possible_truncation)]
     fn file(&self, idx: usize) -> FileRecord {
         let at = self.files_off + idx * FILE_RECORD_LEN;
@@ -631,7 +572,6 @@ impl TarIndex {
         }
     }
 
-    // The on-disk mtime is the i64 bit pattern of a u64 field.
     #[allow(clippy::cast_possible_wrap)]
     fn dir(&self, idx: usize) -> DirRecord {
         let at = self.dirs_off + idx * DIR_RECORD_LEN;
@@ -700,8 +640,6 @@ impl TarIndex {
 }
 
 impl TreeIndex {
-    // The flat format stores every count, offset and length as a u32 field; a layer index whose
-    // entry, child or byte counts overflow those fields is outside what this encoder is built for.
     #[allow(clippy::cast_possible_truncation)]
     fn flatten(self, inode_allocator: &InodeAllocator) -> TarIndex {
         let Self {
@@ -824,12 +762,7 @@ impl TreeIndex {
     }
 }
 
-/// A single (path, kind) entry discovered while scanning one layer's raw tar headers, still
-/// tagged with its originating layer index so a later layer's whiteout can remove exactly the
-/// entries an earlier layer contributed (and nothing from a still-later layer that re-created
-/// the same path).
 enum RawEntry {
-    /// An explicit directory entry (`DIRTYPE`), kept so empty directories exist.
     Dir {
         path: String,
         owner: UserInfo,
@@ -844,21 +777,12 @@ enum RawEntry {
         path: String,
         symlink_idx: usize,
     },
-    /// `.wh.<name>`: delete the single sibling entry `<name>` (file, symlink, or whole directory
-    /// subtree) contributed by any earlier layer. Never removes an entry a later layer in the
-    /// same merge re-creates, since whiteouts are applied strictly in bottom-to-top layer order.
     Whiteout {
         path: String,
     },
-    /// `.wh..wh..opq`: clear every entry earlier layers contributed under this entry's own
-    /// parent directory (but not the directory itself), per the OCI opaque-whiteout spec.
     OpaqueWhiteout {
         parent: String,
     },
-    /// A POSIX hard link (`tar_no_std::TypeFlag::LINK`): `path` aliases whatever `link_target`
-    /// resolves to once every layer is folded. Must be indexed (busybox's official image ships
-    /// `bin/busybox` itself as a hard link) and must stay deferred -- see gm mutable
-    /// fs-tarro-hardlink-busybox.
     HardLink {
         path: String,
         link_target: String,
@@ -866,10 +790,6 @@ enum RawEntry {
 }
 
 impl TreeIndex {
-    /// Parse one layer's raw tar bytes into a flat list of `RawEntry`, tagging every file/symlink
-    /// with `layer_idx` so cross-layer merge order is preserved. Shared by both the single-tar
-    /// legacy path and the multi-layer OCI path -- parsing itself has no whiteout awareness; that
-    /// is applied afterward, once entries from every layer are in one bottom-to-top ordered list.
     fn parse_layer(
         data: &[u8],
         layer_idx: usize,
@@ -877,25 +797,13 @@ impl TreeIndex {
         symlinks: &mut Vec<IndexedSymlink>,
         raw_entries: &mut Vec<RawEntry>,
     ) {
-        // `tar_no_std::TarArchiveRef::entries()` skips every non-regular-file entry, so symlinks
-        // must be indexed by walking the raw header blocks here -- see gm mutable
-        // fs-tarro-raw-header-walk-apk (`apk` through Alpine's usrmerge symlinks).
-        // `BLOCKSIZE` is `512` per the POSIX tar spec and is not expected to change.
         const BLOCKSIZE: usize = 512;
 
-        // A PAX extended header (`XHDTYPE`, typeflag `'x'`) precedes the one entry it applies to
-        // and carries overrides -- most commonly `path=<full name>` -- for any field the following
-        // header's own fixed-width fields can't hold (GNU/POSIX tar's answer to the 100-byte `name`
-        // field being too short for a deeply nested path, e.g. anything under a real
-        // `node_modules/`). Carried across loop iterations and consumed by the very next non-`x`
-        // entry, matching every other real tar reader's PAX semantics.
         let mut pending_pax_path: Option<String> = None;
 
         let mut block_index = 0usize;
         let total_blocks = data.len() / BLOCKSIZE;
         while block_index < total_blocks {
-            // SAFETY: `PosixHeader` is `#[repr(C, packed)]` and exactly `BLOCKSIZE` bytes; the loop
-            // guard above ensures a full block is available at this offset within `data`.
             let header = unsafe {
                 data.as_ptr()
                     .add(block_index * BLOCKSIZE)
@@ -904,7 +812,6 @@ impl TreeIndex {
                     .unwrap()
             };
             if header.is_zero_block() {
-                // One (or, at true end-of-archive, two) all-zero blocks terminate the archive.
                 break;
             }
             block_index += 1;
@@ -925,9 +832,6 @@ impl TreeIndex {
                 }
                 continue;
             }
-            // A global extended header (`XGLTYPE`) applies to every subsequent entry in the
-            // archive, not just the next one -- not needed by any base image this backend
-            // supports; skip its payload without touching `pending_pax_path`.
             if typeflag == tar_no_std::TypeFlag::XGLTYPE {
                 let payload_blocks = header.payload_block_count().unwrap_or(0);
                 block_index += payload_blocks;
@@ -940,9 +844,6 @@ impl TreeIndex {
                 let Ok(filename) = header.name.as_str() else {
                     continue;
                 };
-                // POSIX ustar splits an over-100-byte path across `name` and the 155-byte `prefix`
-                // field; ignoring `prefix` silently corrupts the path to its basename -- see gm
-                // mutable fs-tarro-ustar-prefix-join.
                 match header.prefix.as_str() {
                     Ok(prefix) if !prefix.is_empty() => {
                         let mut joined = String::from(normalize_tar_filename(prefix));
@@ -957,9 +858,6 @@ impl TreeIndex {
                 continue;
             }
 
-            // A whiteout marker ships as a zero-length regular-file entry, not a distinct tar type
-            // flag, so `.wh.<name>` / `.wh..wh..opq` must be detected by basename -- see gm
-            // mutable fs-tarro-whiteout-basename.
             {
                 let (parent, basename) = path.rsplit_once('/').unwrap_or(("", path.as_str()));
                 if basename == ".wh..wh..opq" {
@@ -1000,8 +898,6 @@ impl TreeIndex {
                     files.push(IndexedFile {
                         layer_idx,
                         data_range: content_start..content_end,
-                        // An unparseable octal mode degrades to rwxrwxrwx, never panics -- see gm
-                        // mutable fs-tarro-malformed-tar-field-tolerance.
                         mode: header
                             .mode
                             .to_flags()
@@ -1045,8 +941,6 @@ impl TreeIndex {
                     });
                 }
                 _ => {
-                    // Device nodes and FIFOs are not needed for the base-image use case this
-                    // backend supports.
                     let payload_blocks = header.payload_block_count().unwrap_or(0);
                     block_index += payload_blocks;
                 }
@@ -1054,10 +948,6 @@ impl TreeIndex {
         }
     }
 
-    /// Build an index from one or more OCI-style layer tars, applied bottom-to-top. `layers[0]`
-    /// is the base layer; each subsequent layer's whiteout/opaque-whiteout entries remove
-    /// entries contributed by any strictly-earlier layer (never a later one, since layers are
-    /// folded in order) before that layer's own real files/symlinks are added.
     fn from_layers(layers: Vec<alloc::borrow::Cow<'static, [u8]>>) -> Self {
         let mut files = Vec::new();
         let mut symlinks = Vec::new();
@@ -1073,17 +963,8 @@ impl TreeIndex {
             );
         }
 
-        // Fold `raw_entries` (already in bottom-to-top, then within-layer tar order) into a
-        // path -> latest-contributing-entry map. A whiteout removes whatever the map currently
-        // holds for its target path (and, for a directory target, every path nested under it); an
-        // opaque whiteout removes everything currently nested under its parent. Because entries
-        // are folded strictly in layer order, a later layer's real file always naturally
-        // overwrites (not merely un-deletes) whatever an earlier layer's whiteout removed, and a
-        // whiteout can never remove something a *later* layer goes on to (re-)create.
         let mut live: alloc::collections::BTreeMap<String, RawLiveEntry> =
             alloc::collections::BTreeMap::new();
-        // Hard links resolve against `live` only once every layer is folded -- see gm mutable
-        // fs-tarro-hardlink-busybox.
         let mut deferred_hardlinks: Vec<(String, String)> = Vec::new();
 
         for raw_entry in raw_entries {
@@ -1097,7 +978,6 @@ impl TreeIndex {
                     if path.is_empty() {
                         continue;
                     }
-                    // Only this node is replaced: earlier layers' children stay.
                     if !matches!(live.get(path.as_str()), Some(RawLiveEntry::Dir(..))) {
                         live.remove(path.as_str());
                     }
@@ -1127,8 +1007,6 @@ impl TreeIndex {
             if let Some(&resolved) = live.get(link_target.as_str()) {
                 live.insert(path, resolved);
             }
-            // An unresolvable hard-link target is dropped, not an error -- see gm mutable
-            // fs-tarro-hardlink-busybox.
         }
 
         let mut dirs = alloc::vec![IndexedDir {
@@ -1179,10 +1057,6 @@ impl TreeIndex {
     }
 }
 
-/// The entry currently "live" (visible in the final merged tree) at a given path, tracked while
-/// folding every layer's raw entries in bottom-to-top order. Directories themselves have no
-/// entry here -- they're implied purely by the paths of the files/symlinks that survive the
-/// fold, exactly as the pre-multi-layer single-tar builder already worked.
 #[derive(Clone, Copy)]
 enum RawLiveEntry {
     Dir(UserInfo, i64, Mode),
@@ -1190,11 +1064,6 @@ enum RawLiveEntry {
     Symlink(usize),
 }
 
-/// Remove `path` itself, plus every currently-live entry whose path is nested under it (i.e.
-/// `path` was itself a directory in an earlier layer), from `live`. Used both by an exact-path
-/// whiteout (`.wh.<name>`, which may target a whole directory subtree in an earlier layer) and
-/// before inserting a fresh file/symlink at `path` (a later layer's file may replace what was
-/// previously a directory at the same path, or vice versa).
 fn remove_path_and_descendants(
     live: &mut alloc::collections::BTreeMap<String, RawLiveEntry>,
     path: &str,
@@ -1203,23 +1072,14 @@ fn remove_path_and_descendants(
     remove_descendants_of(live, path);
 }
 
-/// Remove every currently-live entry nested strictly under `parent` (not `parent` itself). Used
-/// by opaque-whiteout handling, and as the subtree-removal half of
-/// [`remove_path_and_descendants`].
 fn remove_descendants_of(
     live: &mut alloc::collections::BTreeMap<String, RawLiveEntry>,
     parent: &str,
 ) {
     if parent.is_empty() {
-        // An empty parent means "everything" would match `starts_with("")` unconditionally --
-        // only reachable via a root-level opaque whiteout, which legitimately does mean "clear
-        // the entire index built so far".
         live.clear();
         return;
     }
-    // Must stay a range query: the `retain` scan it replaced was O(entries^2) and cost 14 s to
-    // index a 2.5 GB rootfs. The `["parent/", "parent0")` bound relies on `BTreeMap` byte
-    // ordering. See gm mutable fs-tarro-subtree-range-query-perf.
     let start = {
         let mut p = String::from(parent);
         p.push('/');
@@ -1242,10 +1102,6 @@ fn remove_descendants_of(
     }
 }
 
-/// Extract the `path` record's value from a PAX extended header payload (POSIX.1-2001 `pax`
-/// format: a sequence of `"<length> <keyword>=<value>\n"` records, `<length>` counting itself).
-/// Ignores every other keyword (`mtime`, `uid`, `linkpath`, ...) -- only the long-name override is
-/// needed by this backend's read-only, metadata-light use case.
 fn parse_pax_path(payload: &str) -> Option<&str> {
     let mut rest = payload;
     while !rest.is_empty() {
@@ -1266,16 +1122,10 @@ fn parse_pax_path(payload: &str) -> Option<&str> {
     None
 }
 
-/// Strip the `./` prefix from tar filenames if present.
-///
-/// This is helpful for tar files that have been created via `tar cvf foo.tar .`
 fn normalize_tar_filename(filename: &str) -> &str {
     filename.strip_prefix("./").unwrap_or(filename)
 }
 
-/// Ensure every ancestor directory of `path` exists in `dirs`, returning the immediate parent's
-/// index and the final path component's name. Shared by both file and symlink tar entries when
-/// building the index in `TarIndex::from_layers`.
 fn ensure_ancestors(
     dirs: &mut Vec<IndexedDir>,
     dirs_by_path: &mut HashMap<String, usize>,
@@ -1340,8 +1190,6 @@ fn mode_of_modeflags(perms: tar_no_std::ModeFlags) -> Mode {
     mode
 }
 
-/// The header's modification time in seconds. `tar_no_std` declares this field decimal, but ustar
-/// stores every numeric field in octal, so it is parsed here from the raw field text.
 fn tar_mtime_seconds(header: &tar_no_std::PosixHeader) -> i64 {
     header
         .mtime
@@ -1353,8 +1201,6 @@ fn tar_mtime_seconds(header: &tar_no_std::PosixHeader) -> i64 {
 }
 
 fn owner_from_posix_header(posix_header: &tar_no_std::PosixHeader) -> UserInfo {
-    // An unparseable or out-of-range octal uid/gid degrades to 0 (root), never panics -- see gm
-    // mutable fs-tarro-malformed-tar-field-tolerance.
     UserInfo {
         user: posix_header.uid.as_number().unwrap_or(0),
         group: posix_header.gid.as_number().unwrap_or(0),

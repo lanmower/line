@@ -1,9 +1,3 @@
-// Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
-
-//! `seccomp(2)`, `prctl(PR_SET_SECCOMP)` and the classic-BPF filter every guest syscall is evaluated
-//! against.
-
 use crate::{ShimFS, ShimPlatform, Task, UserPtr};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -37,7 +31,6 @@ const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
 const SECCOMP_RET_ACTION_FULL: u32 = 0xffff_0000;
 const SECCOMP_RET_DATA: u32 = 0x0000_ffff;
 
-/// `si_code` of a seccomp-generated `SIGSYS` (`SYS_SECCOMP`, from `linux/audit.h`).
 const SYS_SECCOMP: i32 = 1;
 
 #[cfg(target_arch = "x86_64")]
@@ -45,11 +38,8 @@ const AUDIT_ARCH: u32 = 0xc000_003e;
 #[cfg(target_arch = "aarch64")]
 const AUDIT_ARCH: u32 = 0xc000_00b7;
 
-/// `sizeof(struct seccomp_data)`.
 const SECCOMP_DATA_LEN: usize = 64;
-/// Linux's `BPF_MAXINSNS` for a classic filter program.
 const MAX_INSNS: usize = 4096;
-/// Linux caps a `SECCOMP_RET_ERRNO` value at `MAX_ERRNO` and returns it negated.
 const MAX_ERRNO: u16 = 4095;
 
 const BPF_CLASS: u16 = 0x07;
@@ -99,7 +89,6 @@ const BPF_TXA: u16 = BPF_MISC | 0x80;
 const BPF_RET_A: u16 = BPF_RET | BPF_B;
 const BPF_RET_K: u16 = BPF_RET;
 
-/// Linux's `struct sock_filter`: one classic-BPF instruction.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, FromBytes)]
 struct SockFilter {
@@ -109,7 +98,6 @@ struct SockFilter {
     k: u32,
 }
 
-/// Linux's `struct sock_fprog`, including the implicit padding before the pointer.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, FromBytes)]
 struct SockFprog {
@@ -118,19 +106,12 @@ struct SockFprog {
     filter: usize,
 }
 
-/// What a filter decided about one syscall, most severe first.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Verdict {
     Allow,
     Log,
     Trace,
     Errno(u16),
-    /// The 16-bit `SECCOMP_RET_DATA` payload. Linux's `seccomp_send_sigsys` hands it to the
-    /// SIGSYS handler as `si_errno`, and it is the ONLY way that handler knows which trap it is:
-    /// Chromium's sandbox encodes a trap id there and looks it up in its own handler, so dropping
-    /// it (this used to be a bare `Trap`) makes every trap unrecognizable -- Chromium logged
-    /// `Unexpected SIGSYS received.` 21 times in one run while our decoding was otherwise
-    /// faithful, and each trapped syscall then stayed un-emulated.
     Trap(u16),
     KillThread,
     KillProcess,
@@ -149,7 +130,6 @@ impl Verdict {
         }
     }
 
-    /// Linux resolves a stack of filters by severity, so the comparison a caller needs.
     fn severity(self) -> u8 {
         match self {
             Self::Allow => 0,
@@ -204,11 +184,6 @@ fn alu(op: u16, a: u32, y: u32) -> Option<u32> {
     }
 }
 
-/// Runs one classic-BPF program over `data`, returning the raw `SECCOMP_RET_*` value.
-///
-/// Anything Linux would reject at install time but that reaches here anyway (an unsupported mode,
-/// a division by zero, running off the end) yields `SECCOMP_RET_KILL_THREAD`, the same verdict
-/// Linux's own interpreter produces for a non-`RET` exit.
 #[allow(
     clippy::many_single_char_names,
     reason = "a, x, m, k and pc mirror the classic-BPF interpreter's register and operand names"
@@ -218,8 +193,6 @@ fn run_filter(prog: &[SockFilter], data: &[u8; SECCOMP_DATA_LEN]) -> u32 {
     let mut x: u32 = 0;
     let mut m = [0u32; 16];
     let mut pc = 0usize;
-    // Only forward jumps are legal (see `validate`), so `pc` strictly increases and this cannot
-    // loop; the bound is what makes that guarantee local rather than spread over the jump code.
     while let Some(insn) = prog.get(pc) {
         let code = insn.code;
         let k = insn.k;
@@ -296,8 +269,6 @@ fn run_filter(prog: &[SockFilter], data: &[u8; SECCOMP_DATA_LEN]) -> u32 {
             let Some(next) = pc.checked_add(1).and_then(|n| n.checked_add(offset)) else {
                 return 0;
             };
-            // Backward jumps would let a program loop; `validate` rejects them at install time,
-            // and falling off the end (next == len) is a kill, exactly as Linux treats it.
             if next <= pc || next > prog.len() {
                 return 0;
             }
@@ -309,11 +280,6 @@ fn run_filter(prog: &[SockFilter], data: &[u8; SECCOMP_DATA_LEN]) -> u32 {
     0
 }
 
-/// Static validation of a filter program, mirroring Linux's own `bpf_check_classic`.
-///
-/// One notch more permissive than Linux where being stricter would only reject programs Linux
-/// accepts in practice: a jump whose target is exactly the end of the program is allowed here and
-/// kills at runtime, where Linux's forward-reachability walk would have refused it at install.
 fn validate(prog: &[SockFilter]) -> Result<(), Errno> {
     if prog.is_empty() || prog.len() > MAX_INSNS {
         return Err(Errno::EINVAL);
@@ -369,7 +335,6 @@ fn validate(prog: &[SockFilter]) -> Result<(), Errno> {
                 }
             }
             BPF_JMP => {
-                // A target of `prog.len()` is the fall-off-the-end kill; anything beyond is not.
                 let limit = prog.len() - 1 - pc;
                 let op = code & BPF_OP;
                 let in_range = if op == BPF_JA {
@@ -399,17 +364,9 @@ fn validate(prog: &[SockFilter]) -> Result<(), Errno> {
     Ok(())
 }
 
-/// A thread group's seccomp state: the mode, `no_new_privs` and the installed filter stack.
-///
-/// Held on [`crate::syscalls::process::Process`], which every thread of a group shares, so
-/// `SECCOMP_FILTER_FLAG_TSYNC` (install for the whole thread group) needs no extra work and a
-/// filter survives both `clone` and `execve`. `mode` is an atomic so the per-syscall check that
-/// gates all of this costs one relaxed load for the processes that never install a filter.
 pub(crate) struct SeccompState<Platform: ShimPlatform> {
     mode: AtomicU8,
     no_new_privs: AtomicBool,
-    /// Newest first: `seccomp` prepends, and severity ordering makes the order irrelevant to the
-    /// verdict.
     filters: Mutex<Platform, Vec<Box<[SockFilter]>>>,
 }
 
@@ -443,7 +400,6 @@ impl<Platform: ShimPlatform> SeccompState<Platform> {
         self.filters.lock().insert(0, prog);
     }
 
-    /// Copies a fork/clone parent's whole seccomp state onto a fresh child's.
     pub(crate) fn inherit_from(&self, parent: &Self) {
         self.mode.store(parent.mode(), Ordering::Relaxed);
         self.no_new_privs
@@ -453,18 +409,6 @@ impl<Platform: ShimPlatform> SeccompState<Platform> {
         filters.extend(parent.filters.lock().iter().cloned());
     }
 
-    /// Serializes this thread group's seccomp state for a cross-process fork child.
-    ///
-    /// A fork child MUST inherit all three of these on real Linux: the mode, `no_new_privs` and
-    /// the whole filter stack survive `fork()`. Losing `no_new_privs` is not a cosmetic drift --
-    /// Chromium's renderer is a fork of the zygote, and its
-    /// `SandboxBPF::KernelSupportsSeccompBPF()` probe is
-    /// `prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, nullptr)`, which Linux answers `EFAULT` and
-    /// Chromium reads as "this kernel has seccomp-bpf". Without the inherited bit the same call
-    /// answers `EACCES`, the probe reports "not supported", and Chromium's sandbox
-    /// initialization `IMMEDIATE_CRASH`es -- a bare `int3`, SIGTRAP, no message -- about 0.1s
-    /// into every renderer's life. `Arc` cannot cross the OS process boundary, but a filter
-    /// program is plain bytes, so it can.
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     pub(crate) fn to_spec(&self) -> alloc::string::String {
         use core::fmt::Write as _;
@@ -487,9 +431,6 @@ impl<Platform: ShimPlatform> SeccompState<Platform> {
         out
     }
 
-    /// Restores a [`Self::to_spec`] payload onto this (fresh, unfiltered) seccomp state. `None`
-    /// on a malformed spec, which leaves this state exactly as it was -- a child that cannot be
-    /// given its parent's filters is better off unfiltered than half-filtered.
     pub(crate) fn restore_from_spec(&self, spec: &str) -> Option<()> {
         let mode = u8::from_str_radix(spec.get(0..2)?, 16).ok()?;
         let no_new_privs = u8::from_str_radix(spec.get(2..4)?, 16).ok()? != 0;
@@ -554,10 +495,6 @@ impl<Platform: ShimPlatform> SeccompState<Platform> {
 }
 
 impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
-    /// Evaluates this thread group's seccomp filters against the syscall about to run.
-    ///
-    /// `None` when nothing is installed, which is the only case a syscall pays for more than the
-    /// single relaxed load in [`SeccompState::evaluate`].
     pub(crate) fn seccomp_verdict(&self, ctx: &PtRegs, nr: i32) -> Option<Verdict> {
         let mut args = [0u64; 6];
         for (i, arg) in args.iter_mut().enumerate() {
@@ -566,62 +503,31 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         self.process().seccomp.evaluate(nr, ctx.get_ip(), args)
     }
 
-    /// Applies a verdict the syscall must not survive: `Errno` skips the syscall and returns it,
-    /// every other non-allow verdict skips it and delivers `SIGSYS` instead. A `Trap` returns the
-    /// SYSCALL NUMBER, which is real Linux's `syscall_rollback` (`regs->ax = regs->orig_ax`), not a
-    /// success value -- see the `Trap` arm's comment.
     pub(crate) fn apply_seccomp_verdict(
         &self,
         verdict: Verdict,
         nr: i32,
         ip: usize,
     ) -> Result<usize, Errno> {
-        // Trap and kill verdicts are rare and always fatal-ish for the guest thread, so they are
-        // worth one line each: which syscall a filter refused is the only way to tell an
-        // intentional Chromium trap (it installs SIGSYS handlers for those) from a filter our
-        // BPF interpreter evaluated wrongly. `Errno` verdicts are deliberately NOT logged --
-        // Chromium's baseline policy answers hundreds of them per second with EPERM/ENOSYS and
-        // expects every one, so logging them drowns the log (a 1GB log in 2.5 minutes earlier
-        // this pass).
-        let name = crate::diag::syscall_name_pub(usize::try_from(nr).unwrap_or(usize::MAX));
         match verdict {
             Verdict::Trap(data) => {
-                line_util_log::warn!(pid:% = self.pid.get(), nr:? = nr, syscall:? = name, ip:? = ip, trap_id:? = data; "seccomp: SECCOMP_RET_TRAP, delivering SIGSYS");
+                line_util_log::warn!(pid:% = self.pid.get(), nr:? = nr, ip:? = ip, trap_id:? = data; "seccomp: SECCOMP_RET_TRAP, delivering SIGSYS");
             }
             Verdict::Trace => {
-                line_util_log::warn!(pid:% = self.pid.get(), nr:? = nr, syscall:? = name, ip:? = ip; "seccomp: SECCOMP_RET_TRACE with no tracer, delivering SIGSYS");
+                line_util_log::warn!(pid:% = self.pid.get(), nr:? = nr, ip:? = ip; "seccomp: SECCOMP_RET_TRACE with no tracer, delivering SIGSYS");
             }
             Verdict::KillThread => {
-                line_util_log::warn!(pid:% = self.pid.get(), nr:? = nr, syscall:? = name, ip:? = ip; "seccomp: SECCOMP_RET_KILL_THREAD, delivering SIGSYS");
+                line_util_log::warn!(pid:% = self.pid.get(), nr:? = nr, ip:? = ip; "seccomp: SECCOMP_RET_KILL_THREAD, delivering SIGSYS");
             }
             Verdict::KillProcess => {
-                line_util_log::warn!(pid:% = self.pid.get(), nr:? = nr, syscall:? = name, ip:? = ip; "seccomp: SECCOMP_RET_KILL_PROCESS, delivering SIGSYS");
+                line_util_log::warn!(pid:% = self.pid.get(), nr:? = nr, ip:? = ip; "seccomp: SECCOMP_RET_KILL_PROCESS, delivering SIGSYS");
             }
             Verdict::Allow | Verdict::Log | Verdict::Errno(_) => {}
         }
         match verdict {
             Verdict::Errno(data) => Err(errno_from_ret_data(data)),
             Verdict::Trap(data) => {
-                // `data` is the trap id the filter chose; the guest's SIGSYS handler reads it from
-                // `si_errno` (see `deliver_sigsys`), exactly as Linux's `seccomp_send_sigsys`
-                // does. Without it a handler that emulates trapped syscalls cannot tell which one
-                // it was asked to emulate.
                 self.deliver_sigsys(false, nr, ip, data);
-                // `syscall_rollback`: the SIGSYS handler's ucontext must show the syscall NUMBER in
-                // `rax` and the trapping `rip`, because that is the register pair the handler
-                // inspects and overwrites to emulate the syscall (`Syscall::PutValueInUcontext`).
-                // Chromium's `Trap::SigSys` asserts exactly this --
-                // `si_call_addr != SECCOMP_IP(ctx) || si_syscall != SECCOMP_SYSCALL(ctx) ||
-                // si_arch != SECCOMP_ARCH` -- and abandons the trap with "Sanity checks are
-                // failing after receiving SIGSYS." when it does not hold.
-                //
-                // The rollback has to be THIS function's return value rather than a write to
-                // `ctx.rax`: the signal is only queued here and delivered later by
-                // `process_signals`, which snapshots `ctx` into the frame, and by then
-                // `handle_syscall_request` has stored whatever this returned into `ctx.rax`.
-                // Returning `-ENOSYS` (as this used to) made RAX and `si_syscall` disagree on every
-                // trap. A handler that emulates nothing gets the syscall number back as the return
-                // value, which is also what real Linux leaves there.
                 Ok(usize::try_from(nr).unwrap_or(0))
             }
             Verdict::Trace | Verdict::KillThread | Verdict::KillProcess => {
@@ -632,11 +538,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         }
     }
 
-    /// `trap_id` becomes the delivered `siginfo`'s `si_errno`, matching Linux's
-    /// `seccomp_send_sigsys` (`info->si_errno = SECCOMP_RET_DATA`): a SIGSYS handler that emulates
-    /// trapped syscalls (which is what Chromium's sandbox installs one for) has no other way to
-    /// learn which trap fired -- the syscall number alone is not enough when one filter traps
-    /// several syscalls for different reasons.
     fn deliver_sigsys(&self, force_exit: bool, nr: i32, ip: usize, trap_id: u16) {
         let siginfo = Siginfo {
             signo: Signal::SIGSYS.as_i32(),
@@ -661,9 +562,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
             });
     }
 
-    /// `prctl(PR_SET_NO_NEW_PRIVS, 1)`: one-way, inherited by children and never cleared by
-    /// `execve`. Line's `execve` grants no privilege escalation to begin with, so the bit only
-    /// has to gate `seccomp` installs -- which it does, in [`Self::sys_seccomp`].
     pub(crate) fn set_no_new_privs(&self) {
         self.process().seccomp.set_no_new_privs();
         self.publish_proc_seccomp();
@@ -677,7 +575,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         self.process().seccomp.mode()
     }
 
-    /// Reads a `struct sock_fprog` from guest memory and validates its program.
     fn read_fprog(&self, args: usize) -> Result<Box<[SockFilter]>, Errno> {
         let fprog: SockFprog = UserPtr::<SockFprog>::from_usize(args)
             .read_at_offset::<Platform>(0)
@@ -692,7 +589,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         Ok(prog)
     }
 
-    /// Handle syscall `seccomp`.
     pub(crate) fn sys_seccomp(
         &self,
         operation: u32,
@@ -710,8 +606,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
                 Ok(0)
             }
             SECCOMP_SET_MODE_FILTER => {
-                // `NEW_LISTENER` (8) is the only defined flag not modelled here: it hands out an
-                // fd for userspace notification, which has no counterpart in this shim.
                 if flags
                     & !(SECCOMP_FILTER_FLAG_TSYNC
                         | SECCOMP_FILTER_FLAG_LOG
@@ -720,22 +614,12 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
                 {
                     return Err(Errno::EINVAL);
                 }
-                // Linux's `seccomp_set_mode_filter` copies `args` out of userspace BEFORE it checks
-                // `no_new_privs`, so a caller that passes a bogus pointer gets EFAULT whether or not
-                // it could ever have installed a filter. Chromium's `KernelSupportsSeccompBPF()`
-                // probes exactly that: it calls `seccomp(SECCOMP_SET_MODE_FILTER, 0, nullptr)` and
-                // reads EFAULT as "the kernel has seccomp-bpf" and anything else as "it does not".
-                // Checking the privilege first turned that probe into EINVAL and made Chromium
-                // conclude the sandbox was unsupported and silently run unsandboxed.
                 let prog = self.read_fprog(args)?;
                 self.check_can_install()?;
                 self.process().seccomp.add_filter(prog);
                 self.publish_proc_seccomp();
                 Ok(0)
             }
-            // `SECCOMP_GET_NOTIF_SIZES` is deliberately absent: it exists only for the user-
-            // notification feature, which this shim does not model (`NEW_LISTENER` is rejected
-            // above for the same reason), so answering it with sizes would be a lie.
             SECCOMP_GET_ACTION_AVAIL => {
                 if flags != 0 {
                     return Err(Errno::EINVAL);
@@ -759,19 +643,8 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         }
     }
 
-    /// `prctl(PR_SET_SECCOMP, mode, prog)`, the pre-`seccomp(2)` form: no flags, no `TSYNC`.
     pub(crate) fn sys_prctl_set_seccomp(&self, mode: u32, prog: usize) -> Result<usize, Errno> {
-        let result = self.do_prctl_set_seccomp(mode, prog);
-        // `prctl(PR_SET_SECCOMP)` is rare enough to log every time, and its errno is load-bearing:
-        // Chromium's `KernelSupportsSeccompBPF()` probes with a NULL program and reads EFAULT as
-        // "this kernel has seccomp-bpf", so a wrong errno here silently disables (or with the
-        // ordering above, used to disable) Chromium's whole sandbox.
-        line_util_log::warn!(
-            tid:% = self.tid.get(), mode:% = mode, prog:% = format_args!("{prog:#x}"),
-            nnp:% = self.seccomp_no_new_privs(), result:? = result;
-            "diag-seccomp: prctl(PR_SET_SECCOMP)"
-        );
-        result
+        self.do_prctl_set_seccomp(mode, prog)
     }
 
     fn do_prctl_set_seccomp(&self, mode: u32, prog: usize) -> Result<usize, Errno> {
@@ -783,14 +656,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
                 Ok(0)
             }
             m if m == u32::from(SECCOMP_MODE_FILTER) => {
-                // Order matters exactly as it does in `sys_seccomp` above, and for the same
-                // reason: Linux copies the program out of userspace BEFORE it looks at
-                // `no_new_privs`, so a NULL `prog` answers EFAULT even for a caller that could
-                // never install a filter. Chromium's `SandboxBPF::KernelSupportsSeccompBPF()`
-                // probes with `prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, nullptr)` and reads
-                // EFAULT as "this kernel has seccomp-bpf"; checking the privilege first turned
-                // that probe into EACCES, so the renderer concluded the sandbox was unsupported
-                // and took its own unsupported-sandbox `IMMEDIATE_CRASH` path.
                 let prog = self.read_fprog(prog)?;
                 self.check_can_install()?;
                 self.process().seccomp.add_filter(prog);
@@ -801,11 +666,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         }
     }
 
-    /// Installing a filter requires `no_new_privs` or `CAP_SYS_ADMIN`. Linux reports `EACCES`
-    /// (not `EINVAL`, which is reserved for an unknown mode, bad flags or an invalid program) both
-    /// from `seccomp(2)` and from `prctl(PR_SET_SECCOMP)`, so that is what is returned here --
-    /// callers such as Chromium's sandbox treat any other failure as "the kernel has no seccomp
-    /// at all" and silently drop to running unsandboxed.
     fn check_can_install(&self) -> Result<(), Errno> {
         if self.seccomp_no_new_privs() {
             return Ok(());

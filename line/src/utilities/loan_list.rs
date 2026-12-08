@@ -1,39 +1,3 @@
-// Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
-
-//! A thread-safe intrusive linked list with loan semantics.
-//!
-//! This module provides [`LoanList`], a specialized linked list data structure
-//! with two key properties:
-//!
-//! 1. **Pinned, intrusive entries**: List entries are allocated once by the
-//!    caller (potentially on the stack) and must remain pinned. Entries can be
-//!    freely inserted and removed without reallocation.
-//!
-//! 2. **Loan semantics**: Entries can be removed from the list by a third party
-//!    (not the owner) via [`LoanList::extract_if`]. The remover gets temporary
-//!    shared access to the entry (a "loan"), and if the owner tries to remove
-//!    the entry concurrently, they will block until the loan completes.
-//!
-//! This design is particularly useful for managing wait queues.
-//!
-//! # Example
-//!
-//! ```ignore
-//! let line = Line::new(platform);
-//! let list = LoanList::new(&line);
-//!
-//! let mut entry = core::pin::pin!(LoanListEntry::new(platform, 42));
-//! entry.as_mut().insert(&list);
-//!
-//! // Another thread can remove and examine the entry:
-//! for removed_entry in list.drain(|&value| {
-//!     if value == 42 { DrainAction::Remove } else { DrainAction::Keep }
-//! }) {
-//!     println!("Removed: {}", *removed_entry);
-//! }
-//! ```
-
 use core::cell::UnsafeCell;
 use core::ops::ControlFlow;
 use core::ops::Deref;
@@ -45,25 +9,10 @@ use crate::platform::RawMutex;
 use crate::sync::Mutex;
 use crate::sync::RawSyncPrimitivesProvider;
 
-/// A thread-safe intrusive linked list with loan semantics.
-///
-/// `LoanList` allows entries to be inserted and removed concurrently, with the
-/// unique property that entries can be removed by a third party who temporarily
-/// borrows them for examination. If an entry owner tries to remove an entry
-/// that is currently on loan, they will block until the loan completes.
 pub struct LoanList<Platform: RawSyncPrimitivesProvider, T>(
     Mutex<Platform, LinkedList<EntryData<Platform, T>>>,
 );
 
-/// A pinned entry that can be inserted into a [`LoanList`].
-///
-/// The entry stores a value of type `T` and can be inserted onto and removed
-/// from a [`LoanList`]. The entry must remain pinned while it is on the list,
-/// and the list must outlive the entry.
-///
-/// When dropped, the entry automatically removes itself from the list if it is
-/// still inserted. If the entry is currently on loan (via
-/// [`LoanList::extract_if`]), the drop will block until the loan completes.
 pub struct LoanListEntry<'a, Platform: RawSyncPrimitivesProvider, T> {
     node: Node<EntryData<Platform, T>>,
     list: Option<&'a LoanList<Platform, T>>,
@@ -71,10 +20,6 @@ pub struct LoanListEntry<'a, Platform: RawSyncPrimitivesProvider, T> {
 }
 
 impl<'a, Platform: RawSyncPrimitivesProvider, T> LoanListEntry<'a, Platform, T> {
-    /// Creates a new list entry with the given value.
-    ///
-    /// The entry is not yet inserted into any list. Use [`Self::insert`] to add
-    /// it to a list.
     pub fn new(value: T) -> Self {
         Self {
             node: Node {
@@ -89,27 +34,14 @@ impl<'a, Platform: RawSyncPrimitivesProvider, T> LoanListEntry<'a, Platform, T> 
         }
     }
 
-    /// Inserts this entry onto the tail of `list`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the entry is already inserted into a list.
     pub fn insert(self: Pin<&mut Self>, list: &'a LoanList<Platform, T>) {
         assert!(self.as_ref().list.is_none(), "self is already inserted");
 
-        // SAFETY: there are no other concurrent references to `self`.
         let this = unsafe { self.get_unchecked_mut() };
         list.insert_node(&this.node);
         this.list = Some(list);
     }
 
-    /// Removes the entry from its list, if it is inserted.
-    ///
-    /// If the entry is currently on loan to a caller of
-    /// [`LoanList::extract_if`], this method will block until the loan
-    /// completes and the entry is fully returned.
-    ///
-    /// If the entry is not currently inserted, this method does nothing.
     #[cfg_attr(not(test), expect(dead_code))]
     pub fn remove(self: Pin<&mut Self>) {
         if let Some(list) = self.list {
@@ -118,9 +50,6 @@ impl<'a, Platform: RawSyncPrimitivesProvider, T> LoanListEntry<'a, Platform, T> 
         }
     }
 
-    /// Returns a reference to the value stored in this entry.
-    ///
-    /// This can be called whether or not the entry is currently inserted in a list.
     pub fn get(&self) -> &T {
         &self.node.data.value
     }
@@ -135,12 +64,10 @@ impl<Platform: RawSyncPrimitivesProvider, T> Drop for LoanListEntry<'_, Platform
 }
 
 impl<Platform: RawSyncPrimitivesProvider, T> LoanList<Platform, T> {
-    /// Creates a new empty list.
     pub fn new() -> Self {
         Self(Mutex::new(LinkedList::new()))
     }
 
-    /// Inserts a node into the list.
     fn insert_node(&self, node: &Node<EntryData<Platform, T>>) {
         node.data
             .state
@@ -150,7 +77,6 @@ impl<Platform: RawSyncPrimitivesProvider, T> LoanList<Platform, T> {
         unsafe { self.0.lock().push_back(node) };
     }
 
-    /// Removes a node from the list, waiting until it is no longer loaned out.
     fn remove_node(&self, node: &Node<EntryData<Platform, T>>) {
         loop {
             let v = node
@@ -172,19 +98,15 @@ impl<Platform: RawSyncPrimitivesProvider, T> LoanList<Platform, T> {
                 .map_err(EntryState);
             match v {
                 Err(EntryState::REMOVED) => {
-                    // Already removed.
                     return;
                 }
                 Err(EntryState::INSERTED) => {
-                    // Try to remove the entry.
                     let mut list = self.0.lock();
                     if EntryState(node.data.state.underlying_atomic().load(Ordering::Relaxed))
                         != EntryState::INSERTED
                     {
-                        // The state changed after taking the lock. Loop around.
                         continue;
                     }
-                    // Still on the list. Remove it and return.
                     unsafe { list.remove(node) };
                     return;
                 }
@@ -193,7 +115,6 @@ impl<Platform: RawSyncPrimitivesProvider, T> LoanList<Platform, T> {
             }
         }
 
-        // The entry is still in use. Wait for the remover to finish using it.
         loop {
             match EntryState(node.data.state.underlying_atomic().load(Ordering::Acquire)) {
                 EntryState::REMOVED => break,
@@ -201,7 +122,6 @@ impl<Platform: RawSyncPrimitivesProvider, T> LoanList<Platform, T> {
                     let _ = node.data.state.block(s.0);
                 }
                 EntryState::REMOVED_WAKING => {
-                    // Spin until the remover finishes waking us.
                     core::hint::spin_loop();
                 }
                 state => panic!("invalid state waiting for entry removal: {state:?}"),
@@ -209,45 +129,6 @@ impl<Platform: RawSyncPrimitivesProvider, T> LoanList<Platform, T> {
         }
     }
 
-    /// Removes entries from the list based on a predicate, returning an
-    /// iterator of the removed entries.
-    ///
-    /// This method locks the list, iterates through entries, and calls the
-    /// predicate `f` for each entry. The predicate provides both a boolean
-    /// indicating whether to remove the entry, and a direction for continuing
-    /// or stopping the iteration.
-    ///
-    /// The removed entries are "on loan" - they are temporarily accessible via
-    /// the returned iterator while still logically owned by their original
-    /// [`LoanListEntry`]. If an entry owner tries to remove their entry while
-    /// it is on loan, they will block until the loan completes (i.e., until the
-    /// corresponding [`LoanedEntry`] is dropped).
-    ///
-    /// The list lock is released after the entries are selected for removal,
-    /// allowing concurrent insertions and removals while the caller examines
-    /// the loaned entries.
-    ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// # use line::utilities::loan_list::LoanList;
-    ///
-    /// fn extract(list: &LoanList<Platform, u32>) {
-    ///     for entry in list.extract_if(|value| {
-    ///         if value == 42 {
-    ///             ControlFlow::Continue(true)
-    ///         } else if value == 0 {
-    ///             // Include the zero terminator value.
-    ///             ControlFlow::Break(true)
-    ///         } else {
-    ///            ControlFlow::Continue(false)
-    ///         }
-    ///     }) {
-    ///         // Entry is on loan here, owner cannot remove it
-    ///         println!("Removing: {:?}", *entry);
-    ///     } // Loan completes when iterator is dropped
-    /// }
-    /// ```
     pub fn extract_if(
         &self,
         mut f: impl FnMut(&T) -> ControlFlow<bool, bool>,
@@ -261,7 +142,6 @@ impl<Platform: RawSyncPrimitivesProvider, T> LoanList<Platform, T> {
             if current == this.head {
                 current = ptr::null();
             }
-            // Everything on the list is in the INSERTED state.
             assert_eq!(
                 EntryState(entry.data.state.underlying_atomic().load(Ordering::Relaxed)),
                 EntryState::INSERTED
@@ -289,9 +169,7 @@ impl<Platform: RawSyncPrimitivesProvider, T> LoanList<Platform, T> {
     }
 }
 
-/// The data stored in each linked list entry node.
 struct EntryData<Platform: RawSyncPrimitivesProvider, T> {
-    /// Has type [`EntryState`], representing the current state of the entry.
     state: Platform::RawMutex,
     value: T,
 }
@@ -314,26 +192,13 @@ impl core::fmt::Debug for EntryState {
 }
 
 impl EntryState {
-    /// The entry has been inserted into the list.
     const INSERTED: Self = Self(0);
-    /// The entry has been removed from the list and is still on loan.
     const LOANED: Self = Self(1);
-    /// The entry has been removed from the list and is still on loan, and the
-    /// owner is waiting for it to be returned.
     const LOANED_OWNER_WAITING: Self = Self(2);
-    /// The entry has been removed from the list and is no longer loaned out,
-    /// the remover still needs access to the entry just to signal the owner.
     const REMOVED_WAKING: Self = Self(3);
-    /// The entry has been removed from the list and is no longer loaned out.
     const REMOVED: Self = Self(4);
 }
 
-/// An iterator over entries removed from from a list via
-/// [`LoanList::extract_if`].
-///
-/// Each item yielded by this iterator is a [`LoanedEntry`] that provides
-/// shared access to the removed entry's value. The entry remains on loan until
-/// the [`LoanedEntry`] is dropped.
 pub struct ExtractIf<Platform: RawSyncPrimitivesProvider, T> {
     head: *const Node<EntryData<Platform, T>>,
 }
@@ -354,18 +219,10 @@ impl<Platform: RawSyncPrimitivesProvider, T> Iterator for ExtractIf<Platform, T>
 
 impl<Platform: RawSyncPrimitivesProvider, T> Drop for ExtractIf<Platform, T> {
     fn drop(&mut self) {
-        // Ensure all remaining entries are dropped.
         for _ in self {}
     }
 }
 
-/// An extracted entry that is currently on loan from a [`LoanList`].
-///
-/// This type provides shared access to an entry's value while it is temporarily
-/// removed from the list. When dropped, the loan completes and any waiting entry
-/// owner is unblocked.
-///
-/// Dereferences to `&T` to access the underlying value.
 pub struct LoanedEntry<Platform: RawSyncPrimitivesProvider, T> {
     entry: *const Node<EntryData<Platform, T>>,
 }
@@ -394,14 +251,6 @@ impl<Platform: RawSyncPrimitivesProvider, T> Drop for LoanedEntry<Platform, T> {
         match v.map(EntryState).map_err(EntryState) {
             Ok(EntryState::LOANED) => {}
             Err(EntryState::LOANED_OWNER_WAITING) => {
-                // Tell the loaner that a wake is coming, wake up the loaner,
-                // then update the state one last time--after this, the entry
-                // could be reused and can no longer be accessed. The loaner
-                // will spin waiting for this final state change.
-                //
-                // FUTURE: consider adding a `RawMutex` trait method to perform
-                // a set and a wake in one operation to avoid the loaner needing
-                // to spin. Existing platforms could easily support this.
                 entry
                     .data
                     .state
@@ -419,20 +268,14 @@ impl<Platform: RawSyncPrimitivesProvider, T> Drop for LoanedEntry<Platform, T> {
     }
 }
 
-/// A doubly-linked list.
 struct LinkedList<T> {
     head: *const Node<T>,
 }
 
-// SAFETY: `LinkedList` provides shared access to the node data.
 unsafe impl<T: Sync> Send for LinkedList<T> {}
-// SAFETY: `LinkedList` provides shared access to the node data.
 unsafe impl<T: Sync> Sync for LinkedList<T> {}
 
-/// A linked list entry.
 struct Node<T> {
-    /// Use an `UnsafeCell` because we cannot guarantee a single unique mutable
-    /// reference at any given time.
     ptrs: UnsafeCell<ListPointers<T>>,
     data: T,
 }
@@ -462,7 +305,6 @@ impl<T> LinkedList<T> {
         self.head.is_null()
     }
 
-    /// Adds a node to the back of the list.
     unsafe fn push_back(&mut self, new: &Node<T>) {
         unsafe {
             if self.is_empty() {
@@ -482,14 +324,12 @@ impl<T> LinkedList<T> {
         }
     }
 
-    /// Removes a node from the list.
     unsafe fn remove(&mut self, node: &Node<T>) {
         unsafe {
             let ptrs = node.ptrs.get();
             let next = (*ptrs).next;
             let prev = (*ptrs).prev;
             if next == node {
-                // The last node is being removed.
                 self.head = core::ptr::null();
             } else {
                 (*(*next).ptrs.get()).prev = prev;
@@ -501,14 +341,11 @@ impl<T> LinkedList<T> {
         }
     }
 
-    /// Converts the list into a singly-linked list by null-terminating it, returning
-    /// the head pointer.
     unsafe fn into_head(self) -> *const Node<T> {
         if self.is_empty() {
             ptr::null()
         } else {
             let head = self.head;
-            // Null-terminate the list.
             unsafe {
                 let tail = (*(*head).ptrs.get()).prev;
                 (*(*tail).ptrs.get()).next = core::ptr::null();
@@ -618,6 +455,5 @@ mod tests {
         let observed_removed = observed_removed.into_inner();
         assert_eq!(removed, observed_removed);
         assert_eq!(removed, entries_per_key / 2);
-        std::println!("{removed} items removed and observed");
     }
 }

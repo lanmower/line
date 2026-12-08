@@ -1,6 +1,3 @@
-// Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
-
 use alloc::string::String;
 use alloc::string::ToString as _;
 use alloc::vec;
@@ -75,9 +72,8 @@ fn test_iter_entries() {
         .collect();
     entries.sort();
 
-    assert_eq!(entries, vec!["entry1", "entry2"]); // Notice that "x" does not show up
+    assert_eq!(entries, vec!["entry1", "entry2"]);
 
-    // Remove one entry and check again
     descriptors.remove(&fd1);
     let entries_after_removal: Vec<String> = descriptors
         .iter::<MockSubsystem>()
@@ -85,8 +81,6 @@ fn test_iter_entries() {
         .collect();
     assert_eq!(entries_after_removal, vec!["entry2"]);
 
-    // Check that the entry from MockSubsystem2 shows up in the iteration if looking within that
-    // subsystem
     let entries_subsystem2: Vec<String> = descriptors
         .iter::<MockSubsystem2>()
         .map(|(_, e)| e.stuff.clone())

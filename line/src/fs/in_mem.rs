@@ -1,8 +1,3 @@
-// Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
-
-//! An in-memory file system, not backed by any physical device.
-
 use alloc::borrow::ToOwned;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -20,39 +15,20 @@ use super::errors::{
 };
 use super::{DirEntry, FileStatus, FileType, Mode, NodeInfo, SeekWhence, UserInfo};
 
-/// Just a random constant that is distinct from other file systems. In this case, it is
-/// `b'IMem'.hex()`.
 const DEVICE_ID: usize = 0x494d656d;
 
-/// Block size for file system I/O operations
-// TODO(jayb): Determine appropriate block size
 const BLOCK_SIZE: usize = 0;
 
-/// A backing implementation for [`FileSystem`](super::FileSystem) storing all files in-memory.
-///
-/// # Warning
-///
-/// This has no physical backing store, thus any files in memory are erased as soon as this object
-/// is dropped.
 pub struct FileSystem<Platform: sync::RawSyncPrimitivesProvider> {
     line: Line<Platform>,
-    // TODO: Possibly support a single-threaded variant that doesn't have the cost of requiring a
-    // sync-primitives platform, as well as cost of mutexes and such?
     root: sync::RwLock<Platform, RootDir<Platform>>,
     current_user: UserInfo,
     identity_forced: bool,
-    // cwd invariant: always ends with a `/`
     current_working_dir: String,
-    // a source of freshness for providing unique IDs
     unique_id_freshness: core::sync::atomic::AtomicUsize,
 }
 
 impl<Platform: sync::RawSyncPrimitivesProvider> FileSystem<Platform> {
-    /// Construct a new `FileSystem` instance
-    ///
-    /// This function is expected to only be invoked once per platform, as an initialiation step,
-    /// and the created `FileSystem` handle is expected to be shared across all usage over the
-    /// system.
     #[must_use]
     pub fn new(line: &Line<Platform>) -> Self {
         let line = line.clone();
@@ -66,13 +42,10 @@ impl<Platform: sync::RawSyncPrimitivesProvider> FileSystem<Platform> {
             },
             identity_forced: false,
             current_working_dir: "/".into(),
-            unique_id_freshness: 1.into(), // the root dir gets unique ID of 0
+            unique_id_freshness: 1.into(),
         }
     }
 
-    /// The identity permission checks act as: this file system's own user while forced
-    /// (`with_root_privileges`), else the shim's per-thread/per-process one when set, else the
-    /// process-wide effective identity, else the file system's own default user.
     fn acting_user(&self) -> UserInfo {
         if self.identity_forced {
             return self.current_user;
@@ -82,18 +55,10 @@ impl<Platform: sync::RawSyncPrimitivesProvider> FileSystem<Platform> {
             .unwrap_or(self.current_user)
     }
 
-    /// Permanently change the fixed uid/gid used for every subsequent permission check against
-    /// this file system -- the single set of credentials the whole sandboxed guest runs as.
-    /// Unlike [`FileSystem::with_root_privileges`] the change outlives any closure; an OCI rootfs
-    /// root-owned at `0755` needs root here to be writable: gm mut-1789043702913.
     pub fn set_default_user(&mut self, user: u16, group: u16) {
         self.current_user = UserInfo { user, group };
     }
 
-    /// Execute `f` with superuser/root privileges.
-    ///
-    /// This function primarily exists to initialize files. Most regular interaction with the file
-    /// system should be done without this function.
     pub fn with_root_privileges<F>(&mut self, f: F)
     where
         F: FnOnce(&mut Self),
@@ -108,17 +73,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider> FileSystem<Platform> {
         }
     }
 
-    /// Initialize an empty file with `data`, borrowed rather than copied.
-    /// Held clone-on-write: reads and `mmap` (via `get_static_backing_data`) borrow it directly;
-    /// the first write clones the whole buffer -- hence read-heavy files, not write-heavy ones.
-    /// See gm mutable mut-1789043709443.
-    ///
-    /// # Panics
-    ///
-    /// Panics if used on
-    /// - a closed FD
-    /// - a non-file FD
-    /// - a file that already contains data
     pub fn initialize_primarily_read_heavy_file(
         &mut self,
         fd: &FileFd<Platform>,
@@ -143,7 +97,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider> FileSystem<Platform> {
         file.data = data;
     }
 
-    /// Execute `f` as a specific user (for testing purposes).
     #[cfg(test)]
     pub fn with_user<F>(&mut self, user: u16, group: u16, f: F)
     where
@@ -158,7 +111,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider> FileSystem<Platform> {
         }
     }
 
-    /// (Private) Provide a fresh unique ID
     fn fresh_id(&self) -> usize {
         let res = self
             .unique_id_freshness
@@ -174,17 +126,9 @@ impl<Platform: sync::RawSyncPrimitivesProvider> FileSystem<Platform> {
 
 impl<Platform: sync::RawSyncPrimitivesProvider> super::private::Sealed for FileSystem<Platform> {}
 
-/// Maximum number of final-component symlink hops [`FileSystem::resolve_final_symlinks`] will
-/// transparently follow before giving up with `ELOOP`-equivalent behavior. Intentionally a small,
-/// fixed bound, distinct from the 40-hop bound `RootDir::parent_and_entry` applies to intermediate
-/// components.
 const MAX_SYMLINK_HOPS: u32 = 8;
 
 impl<Platform: sync::RawSyncPrimitivesProvider> FileSystem<Platform> {
-    // Gives the absolute path for `path`, resolving any `.` or `..`s, and making sure to account
-    // for any relative paths from current working directory.
-    //
-    // Note: does NOT account for symlinks.
     fn absolute_path(&self, path: impl crate::path::Arg) -> Result<String, PathError> {
         assert!(self.current_working_dir.ends_with('/'));
         let path = path.as_rust_str()?;
@@ -195,17 +139,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider> FileSystem<Platform> {
         }
     }
 
-    /// Given an already-normalized absolute `path`, transparently follow the *final path
-    /// component* if it names a symlink, repeatedly, up to [`MAX_SYMLINK_HOPS`] times.
-    ///
-    /// Intermediate components are handled by `RootDir::parent_and_entry`, which this calls and
-    /// which follows them itself under its own 40-hop bound.
-    ///
-    /// A relative symlink target is resolved relative to the directory containing the symlink
-    /// itself (matching Linux semantics). Returns `Ok(resolved_path)` where `resolved_path` is
-    /// either `path` unchanged (not a symlink) or the final target path after following all hops.
-    /// Returns [`PathError::TooManySymlinkHops`] (`ELOOP`) if more than [`MAX_SYMLINK_HOPS`] hops
-    /// would be required. See gm mutable mut-1789043729871.
     fn resolve_final_symlinks(&self, path: String) -> Result<String, PathError> {
         let mut current = path;
         for _ in 0..MAX_SYMLINK_HOPS {
@@ -227,9 +160,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider> FileSystem<Platform> {
     }
 }
 
-/// Apply an optional new atime/mtime to `perms`, matching Linux's `utimensat` permission rule:
-/// the caller needs either ownership (or root) or write permission on the file to change its
-/// timestamps.
 fn apply_times(
     perms: &mut Permissions,
     current_user: UserInfo,
@@ -271,11 +201,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::FileSystem for FileSystem
             | OFlags::LARGEFILE
             | OFlags::NOFOLLOW
             | OFlags::APPEND
-            // Accepted and ignored: hints that say HOW to do the I/O, never WHAT to open, so none
-            // of them changes what `open` returns or what the caller may then do. `NOATIME` (no
-            // atime is kept here to suppress), `DSYNC`/`SYNC` (nothing here can lose a write),
-            // `DIRECT` (no page cache exists), `ASYNC` (`SIGIO` belongs to the fd layer above),
-            // `CLOEXEC` (a descriptor-table property the shim applies). gm mut-1789044616577.
             | OFlags::NOATIME
             | OFlags::DSYNC
             | OFlags::SYNC
@@ -283,17 +208,12 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::FileSystem for FileSystem
             | OFlags::ASYNC
             | OFlags::CLOEXEC
             | OFlags::PATH;
-        // An unlisted flag is reported, never fatal: this was `unimplemented!("{flags:?}")`, which
-        // panicked the HOST and with it every other guest in the runner. `EINVAL` is what Linux
-        // reports for a flag combination it will not honour. See gm mutable mut-1789044062368.
         if flags.intersects(currently_supported_oflags.complement()) {
             line_util_log::warn!(flags:? = flags; "open: unsupported open flag(s)");
             return Err(OpenError::PathError(PathError::InvalidPathname));
         }
         let path_only = flags.contains(OFlags::PATH);
         let path = self.absolute_path(path)?;
-        // `O_CREAT` must create/replace exactly the named path, never what a stale symlink points
-        // at, and `O_NOFOLLOW` asks for the link itself. See gm mutable mut-1789044063125.
         let path = if flags.contains(OFlags::NOFOLLOW) || flags.contains(OFlags::CREAT) {
             path
         } else {
@@ -310,18 +230,12 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::FileSystem for FileSystem
                 (entry, false)
             } else {
                 let Some((_, parent)) = parent else {
-                    // Only `/` does not have a parent; any other scenario (e.g., missing ancestor)
-                    // is handled already by a `PathError`. If `/` was passed, then it would have
-                    // gotten `Some(entry)` out already. Thus, this is unreachable.
                     unreachable!()
                 };
                 let mut parent = parent.write();
                 if !self.acting_user().can_write(&parent.perms) {
                     return Err(OpenError::NoWritePerms);
                 }
-                // When both O_CREAT and O_DIRECTORY are specified in flags and the
-                // file specified by pathname does not exist, open() will create a
-                // regular file (i.e., O_DIRECTORY is ignored).
                 flags.remove(OFlags::DIRECTORY);
                 parent.perms.mtime = super::clock::now();
                 let old = parent.children.insert(
@@ -354,10 +268,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::FileSystem for FileSystem
             (entry, false)
         };
         let access_mode = flags & (OFlags::WRONLY | OFlags::RDWR);
-        // `O_PATH` must grant neither read nor write however `access_mode` computes (alone it
-        // leaves `access_mode` at `O_RDONLY`, indistinguishable from a real read-only open), and
-        // skips the permission check: a real `O_PATH` open needs only the path to resolve.
-        // See gm mutable mut-1789044063125.
         let read_allowed = if path_only {
             false
         } else if access_mode == OFlags::RDONLY || access_mode == OFlags::RDWR {
@@ -397,9 +307,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::FileSystem for FileSystem
                 .descriptor_table_mut()
                 .insert(Descriptor::Dir { dir: dir.clone() }),
             Entry::Symlink(_) => {
-                // Only reachable when the caller passed `O_NOFOLLOW` (symlink-following was
-                // skipped above) and the final path component is in fact a symlink -- matches
-                // Linux's `open(O_NOFOLLOW)` on a symlink, which fails with `ELOOP`.
                 return Err(OpenError::PathError(PathError::TooManySymlinkHops));
             }
         };
@@ -453,9 +360,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::FileSystem for FileSystem
         debug_assert!(start <= end);
         let retlen = end - start;
         buf[..retlen].copy_from_slice(&file.data[start..end]);
-        // Advance by what was read, never assign `end`: `end` clamps to the file length, so on a
-        // zero-byte read past EOF (reachable, see `seek`) assigning it would silently rewind the
-        // descriptor, where real Linux leaves the offset alone. See gm mutable mut-1789044076728.
         *position += retlen;
         Ok(retlen)
     }
@@ -483,8 +387,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::FileSystem for FileSystem
         if !*write_allowed {
             return Err(WriteError::NotForWriting);
         }
-        // For append mode, we always write at the end of the file.
-        // Note: pwrite (offset != None) ignores append mode per POSIX.
         let mut file = file.write();
         let write_position = if *append_mode && offset.is_none() {
             file.data.len()
@@ -494,10 +396,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::FileSystem for FileSystem
         let end_position = write_position
             .checked_add(buf.len())
             .ok_or(WriteError::FileTooLarge)?;
-        // One fallible reserve for the whole growth this write can cause, so the `resize` and
-        // `extend` below can never reallocate: same reason as `truncate`'s -- a length this
-        // store cannot back must answer an error, and a `pwrite` at offset `1 << 40` is exactly
-        // the guest-supplied number that used to reach an allocation that could only panic.
         if end_position > file.data.len() {
             let extra = end_position - file.data.len();
             file.data
@@ -514,14 +412,12 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::FileSystem for FileSystem
             first_half_len
         } else {
             if write_position > file.data.len() {
-                // Need to pad with 0s because position was past the end of the file
                 file.data.to_mut().resize(write_position, 0);
             }
             0
         };
         file.data.to_mut().extend(&buf[start..]);
         file.perms.mtime = super::clock::now();
-        // Update the file position for positional writes (not pwrite)
         if offset.is_none() {
             *position = end_position;
         }
@@ -548,9 +444,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::FileSystem for FileSystem
         else {
             return Err(SeekError::NotAFile);
         };
-        // `resolver.rs`'s equivalent path rejects `seek` on an `O_PATH` fd outright (matching a
-        // conservative reading of the real Linux contract); keep both backends consistent rather
-        // than letting `O_PATH`-ness be observable via which backend happens to serve a path.
         if !*read_allowed && !*write_allowed {
             return Err(SeekError::PathOnlyFd);
         }
@@ -563,9 +456,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::FileSystem for FileSystem
         let new_posn = base
             .checked_add_signed(offset)
             .ok_or(SeekError::InvalidOffset)?;
-        // Seeking past EOF is legal and useful -- `write` above zero-pads up to the position, so
-        // the gap becomes a hole; refusing it made that unreachable and broke skalibs'
-        // `cdbmake_start`, hence `s6-rc-compile` and an s6-overlay boot. gm mut-1789044084650.
         let _ = file_len;
         *position = new_posn;
         Ok(new_posn)
@@ -591,9 +481,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::FileSystem for FileSystem
         else {
             return Err(TruncateError::IsDirectory);
         };
-        // Both flags false means an `O_PATH` fd (a real read-only open always leaves
-        // `read_allowed` true), which owes the caller Linux's `EBADF`, not `NotForWriting`'s
-        // `EACCES`. See gm mutable mut-1789044076728.
         if !*read_allowed && !*write_allowed {
             return Err(TruncateError::PathOnlyFd);
         }
@@ -609,11 +496,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::FileSystem for FileSystem
                 alloc::borrow::Cow::Owned(d) => d.truncate(length),
             },
             core::cmp::Ordering::Equal => (),
-            // An in-mem file's bytes are ONE contiguous host allocation, so a length the host
-            // cannot back is not a partial write -- it is an allocation the global allocator
-            // cannot fail out of (`mm/allocator.rs`'s rescue has no way to say no), and a panic
-            // here is the end of the whole guest session, not an errno. Reserve fallibly and
-            // answer "too large" instead; `ftruncate(fd, 1 << 40)` is how panicx1 found this.
             core::cmp::Ordering::Greater => {
                 let data = file_data.data.to_mut();
                 data.try_reserve_exact(length - data.len())
@@ -655,9 +537,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::FileSystem for FileSystem
                 Ok(())
             }
             Entry::Symlink(symlink) => {
-                // Linux's `chmod` applies to a symlink's target; this implementation does not
-                // recurse, and a symlink's own mode bits are never consulted, so writing them is
-                // harmless where erroring would not be. See gm mutable mut-1789044090865.
                 let perms = &mut symlink.write().perms;
                 if !(self.acting_user().user == 0 || self.acting_user().user == perms.userinfo.user)
                 {
@@ -670,10 +549,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::FileSystem for FileSystem
     }
 
     fn chmod_fd(&self, fd: &FileFd<Platform>, mode: super::Mode) -> Result<(), ChmodError> {
-        // Operates on the `Arc` the open descriptor already holds, never re-walking by name: a
-        // caller may `unlink` the file and then `fchmod` the still-open fd (wlroots'
-        // `allocate_shm_file_pair`), by which time a path lookup could only fail.
-        // See gm mutable mut-1789044105548.
         let descriptor_table = self.line.descriptor_table();
         let entry = &descriptor_table
             .get_entry_mut(fd)
@@ -790,7 +665,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::FileSystem for FileSystem
         let path = root.resolved_path(&path, self.acting_user())?;
         let (parent, entry) = root.parent_and_entry(&path, self.acting_user())?;
         let Some((_, parent)) = parent else {
-            // Attempted to remove `/`
             return Err(UnlinkError::IsADirectory);
         };
         let Some(entry) = entry else {
@@ -831,8 +705,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::FileSystem for FileSystem
         let from = self.absolute_path(from)?;
         let to = self.absolute_path(to)?;
         if from == to {
-            // Renaming a path onto itself is always a (redundant) success on Linux, provided the
-            // path actually exists.
             let root = self.root.write();
             let (_, entry) = root.parent_and_entry(&from, self.acting_user())?;
             return if entry.is_some() {
@@ -848,20 +720,13 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::FileSystem for FileSystem
 
         let (from_parent, from_entry) = root.parent_and_entry(&from, self.acting_user())?;
         let Some((from_parent_path, from_parent)) = from_parent else {
-            // Attempted to rename `/` itself.
             return Err(RenameError::IsADirectory);
         };
         let Some(from_entry) = from_entry else {
             return Err(PathError::NoSuchFileOrDirectory)?;
         };
-        // Renaming a DIRECTORY onto a name that does not yet exist is supported: it is how a
-        // program installs a tree atomically, and refusing it broke `s6-rc-init`'s publish of
-        // `/run/s6-rc`, stopping an s6-overlay boot. An existing destination is refused whenever
-        // either side is a directory; file-onto-file replaces, as Linux does. gm mut-1789044625250.
         let from_is_dir = matches!(from_entry, Entry::Dir(_));
         if from_is_dir {
-            // A directory cannot be moved inside itself: the subtree would be unreachable from the
-            // root and its own path keys would become self-referential.
             let mut inside = String::from(from.as_str());
             inside.push('/');
             if to.as_str().starts_with(inside.as_str()) {
@@ -871,14 +736,12 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::FileSystem for FileSystem
 
         let (to_parent, to_entry) = root.parent_and_entry(&to, self.acting_user())?;
         let Some((to_parent_path, to_parent)) = to_parent else {
-            // Attempted to rename onto `/` itself.
             return Err(RenameError::DestinationIsADirectory);
         };
         if let Some(Entry::Dir(_)) = to_entry {
             return Err(RenameError::DestinationIsADirectory);
         }
         if from_is_dir && to_entry.is_some() {
-            // Directory onto an existing non-directory is never valid (`ENOTDIR` on Linux).
             return Err(RenameError::IsADirectory);
         }
 
@@ -886,9 +749,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::FileSystem for FileSystem
         let to_name = to.components().unwrap().last().unwrap().to_owned();
         let same_parent = from_parent_path == to_parent_path;
 
-        // Check write permission on both parent directories before mutating anything. When
-        // `from` and `to` share a parent, lock it only once (`RwLock` is not reentrant, so
-        // locking it twice here would deadlock).
         if same_parent {
             let mut parent = from_parent.write();
             if !self.acting_user().can_write(&parent.perms) {
@@ -921,8 +781,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::FileSystem for FileSystem
         }
 
         let moved = root.entries.remove(&from).unwrap();
-        // `RootDir::entries` is keyed by normalized path, so a moved directory must re-key every
-        // descendant too, or old keys still resolve to the moved subtree. gm mut-1789044267194.
         if from_is_dir {
             let old_prefix = alloc::format!("{}/", from.as_str());
             let new_prefix = alloc::format!("{}/", to.as_str());
@@ -957,8 +815,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::FileSystem for FileSystem
         let newpath = self.absolute_path(newpath)?;
         let mut root = self.root.write();
 
-        // Resolve `oldpath` first: it must name an existing regular file (never a directory,
-        // matching Linux's own `EPERM` restriction here -- kept acyclic filesystem trees).
         let (_, old_entry) = root.parent_and_entry(&oldpath, self.acting_user())?;
         let Some(old_entry) = old_entry else {
             return Err(PathError::NoSuchFileOrDirectory)?;
@@ -966,9 +822,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::FileSystem for FileSystem
         let Entry::File(file) = old_entry else {
             return Err(LinkError::IsADirectory);
         };
-        // `parent_and_entry` hands back an owned `Entry` cloning only the `Arc`, so both paths
-        // share one `FileX` and `unique_id` (`stat`'s `ino`) -- a real hard link, and unlinking
-        // one name leaves the other's content alive. See gm mutable mut-1789044267194.
 
         let newpath = root.resolved_path(&newpath, self.acting_user())?;
         let (new_parent, new_entry) = root.parent_and_entry(&newpath, self.acting_user())?;
@@ -976,8 +829,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::FileSystem for FileSystem
             return Err(LinkError::AlreadyExists);
         }
         let Some((_, new_parent)) = new_parent else {
-            // Only `/` does not have a parent; `/` always already exists, so `new_entry.is_some()`
-            // above would already have returned `AlreadyExists`. Thus, this is unreachable.
             unreachable!()
         };
         let mut new_parent = new_parent.write();
@@ -1005,8 +856,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::FileSystem for FileSystem
             return Err(MkdirError::AlreadyExists);
         }
         let Some((_, parent)) = parent else {
-            // Only `/` has no parent, and `/` always exists, so the `AlreadyExists` above would
-            // already have fired. Same reasoning as `symlink` below.
             unreachable!()
         };
         let mut parent = parent.write();
@@ -1050,8 +899,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::FileSystem for FileSystem
             return Err(SymlinkError::AlreadyExists);
         }
         let Some((_, parent)) = parent else {
-            // Only `/` does not have a parent; `/` always already exists, so `entry.is_some()`
-            // above would already have returned `AlreadyExists`. Thus, this is unreachable.
             unreachable!()
         };
         let mut parent = parent.write();
@@ -1100,7 +947,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::FileSystem for FileSystem
         let path = root.resolved_path(&path, self.acting_user())?;
         let (parent, entry) = root.parent_and_entry(&path, self.acting_user())?;
         let Some((_parent_path, parent)) = parent else {
-            // Attempted to make `/`
             return Err(MkdirError::AlreadyExists);
         };
         let None = entry else {
@@ -1139,7 +985,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::FileSystem for FileSystem
         let path = root.resolved_path(&path, self.acting_user())?;
         let (parent, entry) = root.parent_and_entry(&path, self.acting_user())?;
         let Some((_, parent)) = parent else {
-            // Attempted to remove `/`
             return Err(RmdirError::Busy);
         };
         let Some(entry) = entry else {
@@ -1175,7 +1020,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::FileSystem for FileSystem
             return Err(ReadDirError::NotADirectory);
         };
 
-        // find the directory path in the root entries by pointer-equality of the Arc
         let mut parent_path = {
             let root = self.root.read();
             root.entries
@@ -1187,7 +1031,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::FileSystem for FileSystem
                 .unwrap_or(String::new())
         };
 
-        // helper to get NodeInfo by an entries-key (entries keys have no trailing '/')
         let get_node_info = |key: &str| -> Option<NodeInfo> {
             self.root.read().entries.get(key).map(|entry| {
                 let ino = match entry {
@@ -1221,11 +1064,8 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::FileSystem for FileSystem
             ino_info: get_node_info(&parent_path),
         });
 
-        // Append a trailing '/' to `parent_path`.
-        // An empty string (`""`) represents the root.
         parent_path.push('/');
 
-        // Add normal children
         entries.extend(dir.read().children.iter().map(|(name, file_type)| {
             let mut full_path = parent_path.clone();
             full_path.push_str(name);
@@ -1364,14 +1204,9 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::FileSystem for FileSystem
 }
 
 struct RootDir<Platform: sync::RawSyncPrimitivesProvider> {
-    // keys are normalized paths; directories do not have the final `/` (thus the root would be at
-    // the empty-string key "")
     entries: HashMap<String, Entry<Platform>>,
 }
 
-// Parent, if it exists, is the path as well as the directory
-//
-// The entry, if it exists, is just the entry itself
 type ParentAndEntry<'a, D, E> = Result<(Option<(&'a str, D)>, Option<E>), PathError>;
 
 impl<Platform: sync::RawSyncPrimitivesProvider> RootDir<Platform> {
@@ -1395,18 +1230,9 @@ impl<Platform: sync::RawSyncPrimitivesProvider> RootDir<Platform> {
         }
     }
 
-    /// `path` with every INTERMEDIATE symlink expanded, the final component left as named.
-    ///
-    /// `entries` is keyed by full path, so an operation that inserts or removes a key has to use
-    /// the path the entry really lives at. `parent_and_entry` already walks through symlinked
-    /// directories to find the parent and entry; creating `/run/s6-rc/servicedirs/x` through a
-    /// `/run/s6-rc -> /run/s6-rc:tmp` link used to record the new entry under the LITERAL path
-    /// while adding it to the resolved parent's `children`, leaving a listed entry that no lookup
-    /// could find.
     fn resolved_path(&self, path: &str, current_user: UserInfo) -> Result<String, PathError> {
         let (parent, _) = self.parent_and_entry(path, current_user)?;
         let Some((parent_path, _)) = parent else {
-            // Only `/` has no parent.
             return Ok(String::from(path));
         };
         let name = path
@@ -1424,19 +1250,11 @@ impl<Platform: sync::RawSyncPrimitivesProvider> RootDir<Platform> {
         })
     }
 
-    /// Resolve `path` to its parent directory and its final entry, FOLLOWING any symlink that
-    /// appears as an intermediate component.
-    ///
-    /// The final component is deliberately never followed -- it is returned as whatever it is, so
-    /// `lstat`, `readlink`, `unlink` and `rename` keep operating on the link itself. Expanding the
-    /// intermediate ones is what stopped `ln -s dir link; cat link/file` and `s6-rc-init`'s
-    /// symlinked `/run/s6-rc` from failing with `ENOTDIR`. See gm mutable mut-1789044284240.
     fn parent_and_entry(
         &self,
         path: &str,
         current_user: UserInfo,
     ) -> ParentAndEntry<'_, Dir<Platform>, Entry<Platform>> {
-        // Linux's own limit, and for the same reason: a symlink cycle has to terminate somewhere.
         const MAX_SYMLINK_HOPS: usize = 40;
 
         let mut owned_path;
@@ -1450,12 +1268,9 @@ impl<Platform: sync::RawSyncPrimitivesProvider> RootDir<Platform> {
             let components: Vec<&str> = path.normalized_components()?.collect();
             for (index, p) in components.iter().enumerate() {
                 if p.is_empty() || *p == ".." {
-                    // After normalization, these can only be at the start of the path, so can all
-                    // be ignored. We do an `assert` here mostly as a sanity check.
                     assert!(!real_components_seen);
                     continue;
                 }
-                // We have seen real components, should no longer see any empty or `/`s.
                 real_components_seen = true;
                 match self
                     .entries
@@ -1465,10 +1280,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider> RootDir<Platform> {
                     (_, Entry::File(_)) => {
                         return Err(PathError::ComponentNotADirectory);
                     }
-                    // An intermediate component is a symlink: splice its target in and start over.
-                    // A target starting with `/` is absolute; anything else is relative to the
-                    // directory the link itself lives in, which is `collected` minus its own last
-                    // component.
                     (_, Entry::Symlink(link)) => {
                         if hops >= MAX_SYMLINK_HOPS {
                             return Err(PathError::TooManySymlinkHops);
@@ -1552,14 +1363,7 @@ pub(crate) struct FileX {
     perms: Permissions,
     data: alloc::borrow::Cow<'static, [u8]>,
     unique_id: usize,
-    /// Number of directory entries (hard links) naming this file.
     nlink: usize,
-    /// This entry is a named pipe (FIFO), not a regular file.
-    ///
-    /// A FIFO is stored as an ordinary `Entry::File` carrying no data, because everything a
-    /// directory entry has to do -- exist, be walked past, be `stat`ed, be unlinked -- is
-    /// identical. Only its reported [`FileType`] differs, and what a guest gets when it OPENS one
-    /// is a pipe, which the shim arranges; see `FileSystem::make_fifo`.
     is_fifo: bool,
 }
 

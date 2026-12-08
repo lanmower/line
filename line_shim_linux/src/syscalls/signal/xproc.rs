@@ -1,28 +1,3 @@
-// Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
-
-//! Cross-process process registry and signal delivery.
-//!
-//! Under `LINE_PROCESS_FORK=1` a guest `fork()` child can be a separate host process, so the
-//! parent's `Arc<Process>` cannot reach it and `kill()` had nowhere to deliver. Every guest
-//! process is therefore registered in [`SharedProcessTable`], a pointer-free field of
-//! `GlobalState` (which lives in the cross-process shared kernel arena, so every host process in
-//! the fork family sees the same slots). A slot maps a guest pid to the host process that runs
-//! it, its process group, and a bitmask of signals posted to it from other host processes.
-//!
-//! Delivery: a sender ORs the signal's bit into the target slot's `pending` and wakes the target
-//! host process's signal listener (a platform thread blocked on a named event). The listener
-//! drains every slot owned by its host process into the matching `Process::shared_pending` and
-//! interrupts that process's threads, exactly like an in-process `kill()`. Each task also drains
-//! its own slot whenever it checks for pending signals, so a wake that raced the listener's
-//! startup is never lost. `SIGKILL` to a process that owns its whole host process terminates that
-//! host process with the encoded `WIFSIGNALED(SIGKILL)` exit code instead, so it works even when
-//! the target never reaches a signal check.
-//!
-//! Stop/continue (`SIGSTOP`/`SIGTSTP`/`SIGCONT`) cross the boundary like any other signal; the
-//! target then applies whatever it does for them in-process, and this module adds no
-//! job-control stop semantics of its own.
-
 use core::sync::atomic::{
     AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
 };
@@ -38,20 +13,12 @@ use crate::{GlobalStateHandle, ShimFS, ShimPlatform, Task};
 pub(crate) const SHARED_PROCESS_CAPACITY: usize = 512;
 pub(crate) const NO_SLOT: u32 = u32::MAX;
 
-/// `/proc/[pid]/comm` is `TASK_COMM_LEN` (16) bytes on real Linux, NUL included.
 const COMM_MAX: usize = 16;
-/// `/proc/[pid]/cmdline` is unbounded on real Linux, but a slot in a fixed-size shared table
-/// cannot be: this budget is what one process's `argv` gets, and a longer one is truncated to it
-/// (what `ps` does to a terminal width anyway). 512 slots x this is the whole cost.
 const CMDLINE_MAX: usize = 512;
 
 const SLOT_FREE: i32 = 0;
 const SLOT_CLAIMING: i32 = -1;
 
-/// How many registrations the table takes between two sweeps for rows nobody reaped. One sweep
-/// walks 512 slots and asks the host about each live one, so it is worth doing often enough that
-/// a fork-heavy workload cannot fill the table (a few hundred forks), and rarely enough that it
-/// is not per-fork work.
 const SWEEP_EVERY_REGISTRATIONS: u32 = 32;
 
 struct ProcessSlot {
@@ -74,21 +41,6 @@ impl ProcessSlot {
     }
 }
 
-/// The `/proc`-visible identity of one registered pid: the fields of
-/// `line::fs::procfs::ProcSelfInfo` that do NOT depend on which host process is asking.
-///
-/// Kept OUT of [`SharedProcessTable`]'s own inline bytes and allocated as its own arena slice, for
-/// the reason `SharedUnixConnTable` documents: `GlobalState` is built as a value in the creating
-/// process, and 512 slots of this would put ~280 KiB of it on that stack. Pointer-free and
-/// fixed-size, so it is safe to read from any host process of the fork family and holds nothing
-/// process-relative.
-///
-/// Byte-wise, not `Mutex`-guarded: this is read from an arbitrary host process, possibly while the
-/// owner is mid-`execve`, and a cross-process lock on a `/proc` read is exactly the "no path may
-/// block" rule this codebase already paid for. A reader can therefore see a torn
-/// `comm`/`cmdline` during a rewrite -- real `/proc` has the same race, and the answer here is
-/// informational. Lengths are always clamped to the array they name, so a torn length can never
-/// read out of bounds.
 struct ProcIdentitySlot {
     pid: AtomicI32,
     ppid: AtomicI32,
@@ -110,8 +62,6 @@ impl ProcIdentitySlot {
         }
     }
 
-    /// Copies up to `field.len()` bytes of `src` in, and records how many. Relaxed: the
-    /// publishing `Release` store of `pid` is what orders this for a reader.
     fn store_bytes(field: &[AtomicU8], len: &AtomicUsize, src: &[u8]) {
         let n = src.len().min(field.len());
         for (i, b) in src[..n].iter().enumerate() {
@@ -120,8 +70,6 @@ impl ProcIdentitySlot {
         len.store(n, Ordering::Relaxed);
     }
 
-    /// The bytes recorded in `field`. Clamped, so a concurrent rewrite can at worst shorten the
-    /// answer, never overrun the array.
     fn load_bytes(field: &[AtomicU8], len: &AtomicUsize) -> alloc::vec::Vec<u8> {
         let n = len.load(Ordering::Acquire).min(field.len());
         let mut out = alloc::vec::Vec::with_capacity(n);
@@ -143,20 +91,11 @@ pub(crate) struct SlotView {
 
 pub(crate) struct SharedProcessTable {
     slots: [ProcessSlot; SHARED_PROCESS_CAPACITY],
-    /// `/proc`-visible identity, one slot per element of `slots`, indexed by the SAME index.
-    /// Lives in the shared arena (see [`ProcIdentitySlot`]); `identity_shared` is `false` only
-    /// when that allocation failed, in which case this slice is empty and every identity
-    /// read/write is a no-op -- a pointer to a process-private fallback must never be stored in
-    /// `GlobalState`, because a sibling host process would dereference an address it never
-    /// mapped.
     identity: &'static mut [ProcIdentitySlot],
     identity_shared: bool,
 }
 
 impl SharedProcessTable {
-    /// `platform` is only used for the one shared-arena allocation below, so it is taken as an
-    /// `impl` argument rather than made a type parameter of this table: the table itself holds
-    /// nothing platform-shaped, and `GlobalState`'s field would then need a `PhantomData`.
     pub(crate) fn new(platform: &impl line::platform::SharedKernelStateProvider) -> Self {
         let layout = core::alloc::Layout::array::<ProcIdentitySlot>(SHARED_PROCESS_CAPACITY)
             .expect("SHARED_PROCESS_CAPACITY identity-slot-array layout cannot overflow");
@@ -177,26 +116,17 @@ impl SharedProcessTable {
             0
         };
         for i in 0..count {
-            // SAFETY: `ptr` names `count` contiguous `ProcIdentitySlot`s per `layout`, so
-            // `add(i)` stays inside that region; writing a freshly built value into
-            // uninitialized memory (rather than dropping a prior one) is what `write` is for.
-            // One slot at a time, so the largest value ever built on the stack is ~550 bytes.
             unsafe {
                 ptr.as_ptr().add(i).write(ProcIdentitySlot::new());
             }
         }
         Self {
             slots: [const { ProcessSlot::new() }; SHARED_PROCESS_CAPACITY],
-            // SAFETY: `ptr` is non-null and aligned per `layout`, and the loop above initialized
-            // `count` slots at it. `'static` is sound because the arena allocation is never
-            // reclaimed and nothing else holds a reference to it.
             identity: unsafe { core::slice::from_raw_parts_mut(ptr.as_ptr(), count) },
             identity_shared,
         }
     }
 
-    /// The identity slot paired with `index`, when it names `pid` -- `None` when identity is
-    /// unavailable (arena allocation failed) or that slot has not been published for `pid`.
     fn identity_slot(&self, index: u32, pid: i32) -> Option<&ProcIdentitySlot> {
         if !self.identity_shared || pid <= 0 {
             return None;
@@ -205,16 +135,11 @@ impl SharedProcessTable {
         (slot.pid.load(Ordering::Acquire) == pid).then_some(slot)
     }
 
-    /// Publishes what `/proc/<pid>/{comm,cmdline,stat}` render for a pid running in another host
-    /// process. No-op when `pid` is not registered or identity is unavailable: a name is nice to
-    /// have, never worth failing an `execve` over.
     pub(crate) fn publish_identity(&self, pid: i32, parent: i32, comm: &str, cmdline: &[u8]) {
         let Some(index) = self.find(pid) else {
             return;
         };
         let Some(slot) = self.identity_slot(index, pid).or_else(|| {
-            // Never published before: claim it by stamping `pid` first, so a reader either sees
-            // an empty record or a complete one.
             let slot = self.identity.get(index as usize)?;
             slot.pid.store(pid, Ordering::Relaxed);
             Some(slot)
@@ -222,9 +147,6 @@ impl SharedProcessTable {
             return;
         };
 
-        // Blank the record before refilling it, so a reader never sees one pid's `comm` under
-        // another pid's slot (pids are recycled). The `Release` store of `pid` at the end is what
-        // publishes all of it.
         slot.comm_len.store(0, Ordering::Relaxed);
         slot.cmdline_len.store(0, Ordering::Relaxed);
         slot.ppid.store(parent, Ordering::Relaxed);
@@ -233,7 +155,6 @@ impl SharedProcessTable {
         slot.pid.store(pid, Ordering::Release);
     }
 
-    /// `pid`'s published identity as `(ppid, comm, cmdline)`, when the registry has one.
     pub(crate) fn identity_of(
         &self,
         pid: i32,
@@ -300,10 +221,6 @@ impl SharedProcessTable {
         (0..SHARED_PROCESS_CAPACITY as u32).filter_map(|i| self.view(i))
     }
 
-    /// Returns the slot for `pid`, claiming one if it has none. An existing slot keeps its
-    /// `pgid` and pending signals (a parent may already have moved the child into another group
-    /// or signalled it before the child registered itself) and only has its host updated. When
-    /// every slot is taken, slots whose host process has died are reclaimed.
     #[allow(
         clippy::cast_possible_truncation,
         clippy::similar_names,
@@ -324,10 +241,6 @@ impl SharedProcessTable {
             let slot = &self.slots[index as usize];
             slot.host_pid.store(host_pid, Ordering::Release);
             slot.owns_host.store(owns_host, Ordering::Release);
-            line_util_log::warn!(
-                pid:% = pid, host:% = host_pid, idx:% = index, used:% = self.used_slots();
-                "DIAG proc-table register existing"
-            );
             return Some(index);
         }
         for attempt in 0..2 {
@@ -342,20 +255,12 @@ impl SharedProcessTable {
                     )
                     .is_ok()
                 {
-                    // A recycled slot must not keep the previous occupant's `comm`/`cmdline`:
-                    // pids are reused, and a stale name is a wrong answer rather than an absent
-                    // one. Cleared before `pid` is published, so the slot is empty until whoever
-                    // owns the new pid publishes into it.
                     self.clear_identity(i as u32);
                     slot.host_pid.store(host_pid, Ordering::Relaxed);
                     slot.pgid.store(pgid, Ordering::Relaxed);
                     slot.pending.store(0, Ordering::Relaxed);
                     slot.owns_host.store(owns_host, Ordering::Relaxed);
                     slot.pid.store(pid, Ordering::Release);
-                    line_util_log::warn!(
-                        pid:% = pid, host:% = host_pid, idx:% = i, used:% = self.used_slots();
-                        "DIAG proc-table register new"
-                    );
                     return Some(i as u32);
                 }
             }
@@ -363,25 +268,9 @@ impl SharedProcessTable {
                 self.reclaim_dead_hosts(&host_alive);
             }
         }
-        line_util_log::warn!(
-            pid:% = pid, host:% = host_pid, used:% = self.used_slots();
-            "DIAG proc-table register FAILED no free slot"
-        );
         None
     }
 
-    fn used_slots(&self) -> usize {
-        self.members().count()
-    }
-
-    pub(crate) fn occupancy(&self) -> usize {
-        self.slots
-            .iter()
-            .filter(|s| s.pid.load(Ordering::Acquire) > 0)
-            .count()
-    }
-
-    /// Frees every row `is_ghost` says no live process still needs, and returns how many.
     #[allow(
         clippy::cast_possible_truncation,
         reason = "slot indexes are below SHARED_PROCESS_CAPACITY, a small constant"
@@ -393,8 +282,6 @@ impl SharedProcessTable {
             if pid <= 0 || !is_ghost(slot.host_pid.load(Ordering::Acquire), pid) {
                 continue;
             }
-            // Only on success: a failed CAS means another host process owns this slot now, and
-            // clearing it would drop a live process's identity.
             if slot
                 .pid
                 .compare_exchange(pid, SLOT_FREE, Ordering::AcqRel, Ordering::Acquire)
@@ -408,9 +295,6 @@ impl SharedProcessTable {
         reclaimed
     }
 
-    /// A slot registered with host 0 ("no cross-process signal delivery on this platform") carries
-    /// no host to test: reclaiming it would drop a live process from `/proc/<pid>`. It is released
-    /// by `unregister` when that process exits, like any other.
     fn reclaim_dead_hosts(&self, host_alive: &impl Fn(u32) -> bool) {
         self.reclaim_where(|host_pid, _| host_pid != 0 && !host_alive(host_pid));
     }
@@ -442,10 +326,6 @@ impl SharedProcessTable {
             let _ = slot
                 .pid
                 .compare_exchange(pid, SLOT_FREE, Ordering::AcqRel, Ordering::Acquire);
-            line_util_log::warn!(
-                pid:% = pid, idx:% = index, used:% = self.used_slots();
-                "DIAG proc-table unregister"
-            );
         }
     }
 
@@ -469,65 +349,36 @@ impl SharedProcessTable {
     }
 }
 
-/// The fork family's table, published once per host process by [`publish_process_table`] so a
-/// caller with no `GlobalStateHandle` -- `/proc`, which is mounted by `default_fs` before
-/// `GlobalState` exists -- can still ask whether a pid is live. A raw pointer rather than a
-/// reference because the hook that consumes it is a plain `fn` and can carry no state; it is valid
-/// in every host process of the family because the table lives inside `GlobalState`, which is
-/// allocated in the cross-process shared arena at one fixed address in all of them.
 static PUBLISHED_PROCESS_TABLE: AtomicUsize = AtomicUsize::new(0);
 
-/// Hands `/proc` (via `line::fs::procfs::set_pid_known_fn`) the only cross-process answer to
-/// "does guest `pid` exist": [`pid_is_known`]. Called from `LinuxShimBuilder::build`, so every
-/// host process of the fork family -- including each cross-process fork child -- publishes its own
-/// view of the one shared table.
 pub(crate) fn publish_process_table(table: &SharedProcessTable) {
     PUBLISHED_PROCESS_TABLE.store(core::ptr::from_ref(table) as usize, Ordering::Release);
 }
 
-/// Whether some host process in this fork family is running guest `pid`. False before
-/// [`publish_process_table`] runs, which leaves `/proc/<pid>` at `ENOENT` rather than inventing a
-/// process.
 pub(crate) fn pid_is_known(pid: i32) -> bool {
     let raw = PUBLISHED_PROCESS_TABLE.load(Ordering::Acquire);
     if raw == 0 {
         return false;
     }
-    // SAFETY: `PUBLISHED_PROCESS_TABLE` only ever holds the address stored by
-    // `publish_process_table`, which is the `SharedProcessTable` inside this fork family's
-    // `GlobalState`; that allocation outlives every caller here, and the shared arena is mapped at
-    // the same address in each host process, so the reference is valid in whichever one runs this.
     let table = unsafe { &*(raw as *const SharedProcessTable) };
     table.find(pid).is_some()
 }
 
-/// Every guest pid registered anywhere in the fork family, for `readdir("/proc")`.
-///
-/// This is what makes `ls /proc` list the whole session: [`pid_is_known`] answers one pid at a
-/// time and cannot produce a listing, and the caller's own `ProcSelfTable` only ever holds the
-/// pids of one host process -- which under `LINE_PROCESS_FORK=1` is one process out of dozens.
-/// Takes NO lock (the registry is a fixed array of atomics) so a `/proc` read can never block on
-/// another host process's bookkeeping, and is bounded by [`SHARED_PROCESS_CAPACITY`].
 pub(crate) fn live_pids() -> alloc::vec::Vec<i32> {
     let raw = PUBLISHED_PROCESS_TABLE.load(Ordering::Acquire);
     if raw == 0 {
         return alloc::vec::Vec::new();
     }
-    // SAFETY: as in `pid_is_known`.
     let table = unsafe { &*(raw as *const SharedProcessTable) };
     table.members().map(|view| view.pid).collect()
 }
 
-/// `pid`'s published identity, for `/proc/<pid>/{comm,cmdline,stat}` when the process runs in
-/// another host process. `None` when it is not registered or has published nothing, which leaves
-/// those files empty rather than `ENOENT` -- see `line::fs::procfs::PidIdentity`.
 #[allow(clippy::similar_names, reason = "pid/ppid are the POSIX names")]
 pub(crate) fn pid_identity(pid: i32) -> Option<line::fs::procfs::PidIdentity> {
     let raw = PUBLISHED_PROCESS_TABLE.load(Ordering::Acquire);
     if raw == 0 {
         return None;
     }
-    // SAFETY: as in `pid_is_known`.
     let table = unsafe { &*(raw as *const SharedProcessTable) };
     let (ppid, comm, cmdline) = table.identity_of(pid)?;
     Some(line::fs::procfs::PidIdentity {
@@ -562,13 +413,9 @@ fn deliver_bits<Platform: ShimPlatform>(process: &Process<Platform>, bits: u64) 
     process.interrupt_all_threads();
 }
 
-/// Local (this host process only) map from guest pid to the `Process` that runs here, so the
-/// signal listener can turn a drained slot back into a `Process` to deliver into.
 pub(crate) type LocalProcessMap<Platform> =
     line::sync::Mutex<Platform, alloc::collections::BTreeMap<i32, Weak<Process<Platform>>>>;
 
-/// Drains every slot owned by this host process into its `Process`. Runs on the platform's
-/// signal-listener thread.
 fn drain_host<Platform: ShimPlatform, FS: ShimFS>(global: &GlobalStateHandle<Platform, FS>) {
     let host = global.platform.current_host_pid();
     let table = &global.process_table;
@@ -593,9 +440,6 @@ fn drain_host<Platform: ShimPlatform, FS: ShimFS>(global: &GlobalStateHandle<Pla
                 }
                 deliver_bits(&process, bits);
             }
-            // The listener also fires for cross-process data events (`wake_signal_listener` after
-            // a write to a shared connection): every thread blocked in a poll/read re-checks
-            // readiness now instead of at its next bounded repoll tick.
             line::event::polling::bump_external_wake_epoch();
             process.wake_waiting_threads();
         }
@@ -608,9 +452,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         (host != 0).then_some(host)
     }
 
-    /// Registers the calling task's own process (bootstrap or cross-process fork child) and
-    /// starts this host process's signal listener. `owns_host` marks a process that is the whole
-    /// of its host process, which lets `SIGKILL` terminate the host process directly.
     pub(crate) fn xproc_register_self(&self, owns_host: bool) {
         let Some(host) = self.xproc_host() else {
             return;
@@ -623,18 +464,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
             .start_signal_wake_listener(alloc::boxed::Box::new(move || drain_host(&global)));
     }
 
-    /// Releases rows no live process still needs, every [`SWEEP_EVERY_REGISTRATIONS`] calls.
-    ///
-    /// A row is otherwise released only when its parent reaps it (`xproc_unregister`) and, failing
-    /// that, by `register`'s reclaim under allocation PRESSURE -- so a child nobody reaps keeps its
-    /// row until all 512 are taken, `/proc` and `ps` accumulate one ghost per fork (426 of 512 in a
-    /// 400 s chromium run) and a RECYCLED pid can `find()` a dead process's row. A row is a ghost
-    /// here when its host process is gone -- a cross-process fork child IS its own host process, so
-    /// its exit is enough -- or when this host process registered that pid and the `Process` it
-    /// pointed at has since been dropped.
-    ///
-    /// `LINE_PROCTAB_SWEEP_OFF=1` restores the pre-fix behaviour (rows released only under
-    /// pressure) so one binary proves both sides of this.
     fn xproc_sweep_if_due(&self, host: u32) {
         static REGISTRATIONS: AtomicU32 = AtomicU32::new(0);
         if REGISTRATIONS
@@ -642,9 +471,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
             .wrapping_rem(SWEEP_EVERY_REGISTRATIONS)
             != 0
         {
-            return;
-        }
-        if self.global.platform.env_flag("LINE_PROCTAB_SWEEP_OFF") {
             return;
         }
         let dead_here: alloc::vec::Vec<i32> = {
@@ -657,17 +483,12 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
             local.retain(|_, process| process.strong_count() > 0);
             dead
         };
-        let reclaimed = self.global.process_table.reclaim_where(|host_pid, pid| {
+        self.global.process_table.reclaim_where(|host_pid, pid| {
             !self.global.platform.is_process_alive(host_pid)
                 || (host_pid == host && dead_here.contains(&pid))
         });
-        line_util_log::warn!(
-            host:% = host, rows:% = self.global.process_table.occupancy(), reclaimed:% = reclaimed;
-            "diag-proctab: swept the shared process table"
-        );
     }
 
-    /// Registers a process that runs in this host process under guest pid `pid`.
     pub(crate) fn xproc_register_local(
         &self,
         pid: i32,
@@ -689,10 +510,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         if let Some(pgid) = self.global.process_table.pgid(index, pid) {
             process.pgid.store(pgid, Ordering::Relaxed);
         }
-        // Only a real host pid gets a slot: the slot is what routes `kill()` through the
-        // cross-process `pending` bitmask and the wake listener, and host 0 means this platform
-        // has neither. Publishing the slot for such a process would post signals into a bitmask
-        // nobody drains, so registration here is for `/proc/<pid>` visibility only.
         if host != 0 {
             process.xproc_slot.store(index, Ordering::Release);
             let mut local = self.global.xproc_local.lock();
@@ -701,17 +518,10 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         }
     }
 
-    /// Registers a forked child that is still being set up: its host is provisionally this host
-    /// process, so signals posted before it is running wait in its slot.
     pub(crate) fn xproc_preregister_child(&self, child_pid: i32, pgid: i32) {
         let platform = self.global.platform;
-        // A platform with no cross-process signal delivery reports no host pid, and this used to
-        // return here -- so no guest process was ever in the registry and `/proc/<pid>` answered
-        // ENOENT for every process this host process does not itself run. Register under host 0
-        // ("host unknown") instead; `reclaim_dead_hosts` leaves such a slot alone.
         let host = match self.xproc_host() {
             Some(h) => h,
-            None if platform.env_flag("LINE_PROC_PID_TABLE_LEGACY") => return,
             None => 0,
         };
         let _ = self
@@ -722,13 +532,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
             });
     }
 
-    /// Publishes this process's `comm`/`cmdline`/`ppid` into the shared registry, so `/proc/<pid>`
-    /// can name it from ANOTHER host process. Called wherever the local `ProcSelfTable` gains or
-    /// replaces a row -- `execve`, `clone`, and a cross-process fork child restoring its carried
-    /// identity -- because that row is precisely the data no sibling process can reach.
-    ///
-    /// A no-op when this pid has no row yet or no registry slot: a name in `/proc` is worth
-    /// having, never worth failing an `execve` over.
     #[allow(clippy::similar_names, reason = "pid/ppid are the POSIX names")]
     pub(crate) fn xproc_publish_identity(&self, pid: i32, ppid: i32) {
         let Some(info) = self.global.proc_self_info.read().portable_snapshot(pid) else {
@@ -739,8 +542,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
             .publish_identity(pid, ppid, info.comm.as_str(), &info.cmdline);
     }
 
-    /// Points a pre-registered child's slot at the host process `spawn_cross_process_fork_child`
-    /// just created for it.
     pub(crate) fn xproc_child_spawned(
         &self,
         child_pid: i32,
@@ -755,24 +556,11 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         }
     }
 
-    /// Called only after `pid` has exited AND been reaped (`wait4`/`waitid`); see the four call
-    /// sites in `syscalls::process`.
-    ///
-    /// Deliberately NOT gated on `xproc_host()`: on a platform with no host process identity
-    /// (`current_host_pid() == 0`) the registry exists for `/proc/<pid>` visibility only, and a
-    /// guest pid is still registered there -- `xproc_preregister_child` registers under host 0 for
-    /// exactly that reason. Gating the release on a host pid that platform never has left those
-    /// slots APPEND-ONLY: every pid ever forked stayed in the fixed 512-slot table for the rest of
-    /// the run, so `ls /proc` grew to ~505 entries against 14 live host processes and then ran out
-    /// of slots, after which every new process was invisible in `/proc`. A reap is the one moment
-    /// the pid is known to be gone, on every platform alike, and the table lives in the shared
-    /// arena, so the reaping host process frees the slot validly.
     pub(crate) fn xproc_unregister(&self, pid: i32) {
         self.global.process_table.unregister(pid);
         self.global.xproc_local.lock().remove(&pid);
     }
 
-    /// Moves the calling task's own slot's pending bits into its process's `shared_pending`.
     pub(crate) fn xproc_drain_own(&self) {
         let process = self.process();
         let index = process.xproc_slot.load(Ordering::Acquire);
@@ -792,14 +580,11 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         }
     }
 
-    /// The process group of `pid` as the registry records it.
     pub(crate) fn xproc_pgid_of(&self, pid: i32) -> Option<i32> {
         self.xproc_host()?;
         self.global.process_table.lookup(pid).map(|v| v.pgid)
     }
 
-    /// Records `pgid` for `pid` in the registry and, when that process runs here, in its local
-    /// `Process` too. Returns whether `pid` is registered.
     #[allow(clippy::similar_names, reason = "pid/pgid are the POSIX names")]
     pub(crate) fn xproc_set_pgid(&self, pid: i32, pgid: i32) -> bool {
         if self.xproc_host().is_none() {
@@ -822,8 +607,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         true
     }
 
-    /// Delivers `signal` (`None` = existence probe) to registered process `pid`. `ESRCH` if the
-    /// registry is disabled or `pid` is not registered.
     pub(crate) fn xproc_send(&self, pid: i32, signal: Option<Signal>) -> Result<(), Errno> {
         let my_host = self.xproc_host().ok_or(Errno::ESRCH)?;
         let view = self.global.process_table.lookup(pid).ok_or(Errno::ESRCH)?;
@@ -834,8 +617,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         Ok(())
     }
 
-    /// Delivers `signal` to every registered process other than the caller that `select`
-    /// accepts. Returns the pids it reached (empty when the registry is disabled).
     pub(crate) fn xproc_send_many(
         &self,
         signal: Option<Signal>,
@@ -848,9 +629,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
 }
 
 impl<Platform: ShimPlatform, FS: ShimFS> GlobalStateHandle<Platform, FS> {
-    /// Sends `signal` to every registered member of process group `pgid` (the pty line
-    /// discipline's `ISIG` path, which has no sending `Task`). Returns whether any member was
-    /// reached.
     pub(crate) fn xproc_signal_group(&self, pgid: i32, signal: Signal) -> bool {
         !self
             .xproc_send_many(Some(signal), |v| v.pgid == pgid)
@@ -878,10 +656,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> GlobalStateHandle<Platform, FS> {
         targets.iter().map(|v| v.pid).collect()
     }
 
-    /// Wakes every OTHER host process's blocked waiters. The network stack (`Network`) is shared
-    /// but readiness notification is per process (`Pollee` observers are local), so a socket state
-    /// change noticed by whichever process ran the poll -- an incoming connection, data, a close --
-    /// would otherwise leave a waiter in a different process asleep until its own next tick.
     pub(crate) fn xproc_poke_other_hosts(&self) {
         let me = self.platform.current_host_pid();
         if me == 0 {
@@ -896,8 +670,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> GlobalStateHandle<Platform, FS> {
         }
     }
 
-    /// A process that was its whole host process is gone once that host process is. Such a slot
-    /// is released here, since an orphan's slot is never released by a reap.
     fn xproc_alive_or_release(&self, view: SlotView, my_host: u32) -> bool {
         if view.owns_host
             && view.host_pid != my_host

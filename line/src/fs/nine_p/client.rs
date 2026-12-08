@@ -1,10 +1,3 @@
-// Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
-
-//! 9P client implementation
-//!
-//! This module provides a high-level client for the 9P2000.L protocol.
-
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
@@ -16,7 +9,6 @@ use super::Error;
 use super::fcall::{self, Fcall, FcallStr, GetattrMask, TaggedFcall};
 use super::transport::{self, Read, Write};
 
-/// Pool of 9P Fid values
 struct FidPool<Platform: RawSyncPrimitivesProvider> {
     inner: Mutex<Platform, IdPool>,
 }
@@ -28,8 +20,6 @@ impl<Platform: RawSyncPrimitivesProvider> FidPool<Platform> {
         }
     }
 
-    /// Allocate a new fid wrapped in a refcounted handle. The pool slot is
-    /// recycled when the [`Fid`] is dropped.
     fn allocate(self: &Arc<Self>) -> Result<Fid<Platform>, Error> {
         let id = self.inner.lock().allocate().ok_or(Error::Io)?;
         Ok(Fid {
@@ -40,13 +30,11 @@ impl<Platform: RawSyncPrimitivesProvider> FidPool<Platform> {
         })
     }
 
-    /// Return a fid value to the pool.
     fn recycle(&self, id: fcall::Fid) {
         self.inner.lock().recycle(id);
     }
 }
 
-/// Refcounted handle to a 9P fid value.
 pub(super) struct Fid<Platform: RawSyncPrimitivesProvider> {
     inner: Arc<FidInner<Platform>>,
 }
@@ -60,7 +48,6 @@ impl<Platform: RawSyncPrimitivesProvider> Clone for Fid<Platform> {
 }
 
 impl<Platform: RawSyncPrimitivesProvider> Fid<Platform> {
-    /// The wire-level u32 fid for encoding into 9P messages.
     fn id(&self) -> fcall::Fid {
         self.inner.id
     }
@@ -83,43 +70,23 @@ impl<Platform: RawSyncPrimitivesProvider> Drop for FidInner<Platform> {
     }
 }
 
-/// 9P client state for writing to the connection
 struct ClientWriteState<T> {
-    /// The underlying transport
     transport: T,
-    /// Write buffer
     wbuf: Vec<u8>,
 }
 
-/// 9P client
-///
-/// This client provides synchronous 9P protocol operations. It uses a transport
-/// that implements both Read and Write traits.
 pub(super) struct Client<Platform: RawSyncPrimitivesProvider, T: Read + Write> {
-    /// Maximum message size negotiated with server
     msize: u32,
-    /// Write state protected by a mutex
     write_state: Mutex<Platform, ClientWriteState<T>>,
-    /// Read buffer for responses
     rbuf: Mutex<Platform, Vec<u8>>,
-    /// Pool of fid values, shared with every live [`Fid`] handle.
     fids: Arc<FidPool<Platform>>,
-    /// Next tag for synchronous operations
     next_tag: AtomicU16,
-    /// Whether the transport state is no longer safe to use.
     transport_failed: AtomicBool,
 }
 
 impl<Platform: RawSyncPrimitivesProvider, T: Read + Write> Client<Platform, T> {
-    /// Cap on the number of entries `readdir_all` will accumulate from an
-    /// untrusted server before bailing with `InvalidResponse`.
     const MAX_READDIR_ENTRIES: usize = 1_000_000;
 
-    /// Create a new 9P client and perform version negotiation
-    ///
-    /// # Arguments
-    /// * `transport` - The underlying transport for read/write operations
-    /// * `max_msize` - Maximum message size to request
     pub(super) fn new(mut transport: T, max_msize: u32) -> Result<Self, Error> {
         const MIN_MSIZE: u32 = 4096 + fcall::READDIRHDRSZ;
         let bufsize = max_msize.max(MIN_MSIZE);
@@ -127,7 +94,6 @@ impl<Platform: RawSyncPrimitivesProvider, T: Read + Write> Client<Platform, T> {
         let mut wbuf = Vec::with_capacity(bufsize as usize);
         let mut rbuf = Vec::with_capacity(bufsize as usize);
 
-        // Perform version handshake
         transport::write_message(
             &mut transport,
             &mut wbuf,
@@ -173,7 +139,6 @@ impl<Platform: RawSyncPrimitivesProvider, T: Read + Write> Client<Platform, T> {
         })
     }
 
-    /// Send a request and wait for the response
     fn fcall<F, R>(&self, fcall: Fcall<'_>, f: F) -> Result<R, Error>
     where
         F: FnOnce(Fcall<'_>) -> Result<R, Error>,
@@ -192,8 +157,6 @@ impl<Platform: RawSyncPrimitivesProvider, T: Read + Write> Client<Platform, T> {
         }
 
         let mut rbuf = self.rbuf.lock();
-        // Loop until we get a response with matching tag (in case of stale responses)
-        // TODO: support concurrent requests by allowing out-of-order responses and matching tags accordingly
         loop {
             let response = match transport::read_message(transport, &mut rbuf, self.msize as usize)
             {
@@ -211,9 +174,6 @@ impl<Platform: RawSyncPrimitivesProvider, T: Read + Write> Client<Platform, T> {
     }
 
     fn next_tag(&self) -> u16 {
-        // NOTAG is reserved for Tversion/Rversion, so cycle through 1..NOTAG.
-        // `fetch_update` returns the value before the update, which is the tag
-        // we want to use for this fcall.
         self.next_tag
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 debug_assert!(current != fcall::NOTAG);
@@ -226,7 +186,6 @@ impl<Platform: RawSyncPrimitivesProvider, T: Read + Write> Client<Platform, T> {
             .unwrap()
     }
 
-    /// Attach to a remote filesystem
     pub(super) fn attach(
         &self,
         uname: &str,
@@ -259,12 +218,6 @@ impl<Platform: RawSyncPrimitivesProvider, T: Read + Write> Client<Platform, T> {
         }
     }
 
-    /// Walks the path from the given fid.
-    ///
-    /// The given wnames should not exceed the maximum number of elements (fcall::MAXWELEM),
-    /// which is checked at the beginning of the function. This is an internal function that
-    /// is used by [`walk_chunked`](Client::walk_chunked), which handles the case where the
-    /// number of elements exceeds the limit.
     fn walk_once(
         &self,
         fid: &Fid<Platform>,
@@ -283,8 +236,6 @@ impl<Platform: RawSyncPrimitivesProvider, T: Read + Write> Client<Platform, T> {
             }),
             |response| match response {
                 Fcall::Rwalk(fcall::Rwalk { wqids }) => {
-                    // A server returning more qids than we requested is a
-                    // protocol violation; reject rather than silently accept.
                     if wqids.len() > wnames_len {
                         return Err(Error::InvalidResponse);
                     }
@@ -305,9 +256,6 @@ impl<Platform: RawSyncPrimitivesProvider, T: Read + Write> Client<Platform, T> {
         }
     }
 
-    /// Walks the path from the given fid, handling paths longer than fcall::MAXWELEM by walking in chunks.
-    ///
-    /// Returns the qids for each path component and a new fid for the final location on success.
     fn walk_chunked(
         &self,
         fid: &Fid<Platform>,
@@ -334,7 +282,6 @@ impl<Platform: RawSyncPrimitivesProvider, T: Read + Write> Client<Platform, T> {
             if let Some(p) = prev.take() {
                 self.clunk(p);
             }
-            // It means that the walk failed at the nwqid-th element
             if new_len < chunk.len() {
                 self.clunk(new_f);
                 return Err(Error::Remote(super::ENOENT));
@@ -344,9 +291,6 @@ impl<Platform: RawSyncPrimitivesProvider, T: Read + Write> Client<Platform, T> {
         Ok((wqids, prev.unwrap()))
     }
 
-    /// Walk to a path from a given fid.
-    ///
-    /// Returns the qids for each path component and a new fid for the final location.
     pub(super) fn walk<S: AsRef<[u8]>>(
         &self,
         fid: &Fid<Platform>,
@@ -359,7 +303,6 @@ impl<Platform: RawSyncPrimitivesProvider, T: Read + Write> Client<Platform, T> {
         self.walk_chunked(fid, &wnames)
     }
 
-    /// Open a file
     pub(super) fn open(
         &self,
         fid: &Fid<Platform>,
@@ -378,11 +321,6 @@ impl<Platform: RawSyncPrimitivesProvider, T: Read + Write> Client<Platform, T> {
         )
     }
 
-    /// Create a file with the given name and flags.
-    ///
-    /// The input `dfid` initially represents the parent directory of the new
-    /// file; on success the same fid value represents the new file server-side.
-    /// On error, we clunk it here.
     pub(super) fn create(
         &self,
         dfid: Fid<Platform>,
@@ -414,7 +352,6 @@ impl<Platform: RawSyncPrimitivesProvider, T: Read + Write> Client<Platform, T> {
         }
     }
 
-    /// Read from a file
     pub(super) fn read(
         &self,
         fid: &Fid<Platform>,
@@ -446,7 +383,6 @@ impl<Platform: RawSyncPrimitivesProvider, T: Read + Write> Client<Platform, T> {
         )
     }
 
-    /// Write to a file
     pub(super) fn write(
         &self,
         fid: &Fid<Platform>,
@@ -478,7 +414,6 @@ impl<Platform: RawSyncPrimitivesProvider, T: Read + Write> Client<Platform, T> {
         )
     }
 
-    /// Get file attributes
     pub(super) fn getattr(
         &self,
         fid: &Fid<Platform>,
@@ -497,7 +432,6 @@ impl<Platform: RawSyncPrimitivesProvider, T: Read + Write> Client<Platform, T> {
         )
     }
 
-    /// Set file attributes
     pub(super) fn setattr(
         &self,
         fid: &Fid<Platform>,
@@ -518,11 +452,6 @@ impl<Platform: RawSyncPrimitivesProvider, T: Read + Write> Client<Platform, T> {
         )
     }
 
-    /// Read directory entries starting at the given offset.
-    ///
-    /// The `offset` is an opaque cookie from the server (taken from
-    /// [`DirEntry::offset`](fcall::DirEntry::offset)); pass `0` to start from the beginning.
-    /// Use [`readdir_all`](Client::readdir_all) to read all entries.
     pub(super) fn readdir(
         &self,
         fid: &Fid<Platform>,
@@ -550,7 +479,6 @@ impl<Platform: RawSyncPrimitivesProvider, T: Read + Write> Client<Platform, T> {
         )
     }
 
-    /// Read all directory entries
     pub(super) fn readdir_all(
         &self,
         fid: &Fid<Platform>,
@@ -576,7 +504,6 @@ impl<Platform: RawSyncPrimitivesProvider, T: Read + Write> Client<Platform, T> {
         Ok(all_entries)
     }
 
-    /// Create a directory
     pub(super) fn mkdir(
         &self,
         dfid: &Fid<Platform>,
@@ -599,7 +526,6 @@ impl<Platform: RawSyncPrimitivesProvider, T: Read + Write> Client<Platform, T> {
         )
     }
 
-    /// Remove the file represented by fid and clunk the fid, even if the remove fails.
     pub(super) fn remove(&self, fid: Fid<Platform>) -> Result<(), Error> {
         self.fcall(
             Fcall::Tremove(fcall::Tremove { fid: fid.id() }),
@@ -609,10 +535,8 @@ impl<Platform: RawSyncPrimitivesProvider, T: Read + Write> Client<Platform, T> {
                 _ => Err(Error::InvalidResponse),
             },
         )
-        // `fid` drops here regardless of result
     }
 
-    /// Remove (unlink) a file or directory
     pub(super) fn unlinkat(
         &self,
         dfid: &Fid<Platform>,
@@ -633,7 +557,6 @@ impl<Platform: RawSyncPrimitivesProvider, T: Read + Write> Client<Platform, T> {
         )
     }
 
-    /// Rename a file
     pub(super) fn rename(
         &self,
         fid: &Fid<Platform>,
@@ -654,7 +577,6 @@ impl<Platform: RawSyncPrimitivesProvider, T: Read + Write> Client<Platform, T> {
         )
     }
 
-    /// Fsync a file
     #[expect(dead_code)]
     pub(super) fn fsync(&self, fid: &Fid<Platform>, datasync: bool) -> Result<(), Error> {
         self.fcall(
@@ -670,7 +592,6 @@ impl<Platform: RawSyncPrimitivesProvider, T: Read + Write> Client<Platform, T> {
         )
     }
 
-    /// Clunk (close) a fid.
     pub(super) fn clunk(&self, fid: Fid<Platform>) {
         let _ = self.fcall(
             Fcall::Tclunk(fcall::Tclunk { fid: fid.id() }),
@@ -680,10 +601,8 @@ impl<Platform: RawSyncPrimitivesProvider, T: Read + Write> Client<Platform, T> {
                 _ => Err(Error::InvalidResponse),
             },
         );
-        // Per 9P2000.L semantics, the server-side fid is destroyed even if clunk fails.
     }
 
-    /// Clone a fid (walk with empty path)
     pub(super) fn clone_fid(&self, fid: &Fid<Platform>) -> Result<Fid<Platform>, Error> {
         let empty: [&str; 0] = [];
         let (_, new_fid) = self.walk(fid, &empty)?;

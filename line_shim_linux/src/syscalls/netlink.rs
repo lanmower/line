@@ -1,18 +1,3 @@
-// Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
-
-//! Minimal `AF_NETLINK` socket support -- enough for `udev_monitor_new_from_netlink()`
-//! (`NETLINK_KOBJECT_UEVENT`) to succeed, without any real kernel netlink subsystem behind it.
-//!
-//! This shim's guest device set is static for the lifetime of a single guest process (no real
-//! hardware ever appears/disappears while it runs), so a `NETLINK_KOBJECT_UEVENT` monitor that
-//! never delivers any message is faithful, correct behavior for this environment -- not a
-//! shortcut. `bind()`/`getsockname()` succeed and echo back whatever `sockaddr_nl` fields the
-//! guest set (synthesizing a non-zero `nl_pid` on request, matching real Linux's auto-assign
-//! behavior); `recvmsg()`/`read()` never has data and is never ready, matching a socket with no
-//! kernel-side event source; `sendmsg()`/`write()` accept and discard, matching a socket with no
-//! peer to fail against.
-
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -29,24 +14,15 @@ impl FdEnabledSubsystem for NetlinkSocketSubsystem {
 }
 impl FdEnabledSubsystemEntry for NetlinkSocket {}
 
-/// Process-wide counter backing auto-assigned `nl_pid` values (real Linux assigns the calling
-/// thread's own PID by default, falling back to a kernel-picked unique value on collision --
-/// this shim has no other netlink socket to collide with, so a simple monotonic counter,
-/// distinct from any real PID, is sufficient to give each auto-bound socket a unique identity).
 static NEXT_AUTO_PID: AtomicU32 = AtomicU32::new(1);
 
-/// Weak observers of a socket's readiness, each with the events it asked for.
 type ObserverList = spin::Mutex<alloc::vec::Vec<(alloc::sync::Weak<dyn Observer<Events>>, Events)>>;
 
 pub(crate) struct NetlinkSocket {
     status: core::sync::atomic::AtomicU32,
-    /// `nl_pid` as bound by the guest, or 0 if never explicitly bound (matching real Linux's
-    /// unbound-socket `getsockname` behavior, which also reports an all-zero address).
     bound_pid: AtomicU32,
-    /// `nl_groups` as bound by the guest, or 0 if never explicitly bound.
     bound_groups: AtomicU32,
     protocol: u8,
-    /// Replies the (synthetic) kernel generated for requests sent on this socket, one datagram each.
     rx: spin::Mutex<alloc::collections::VecDeque<alloc::vec::Vec<u8>>>,
     observers: ObserverList,
 }
@@ -56,7 +32,6 @@ const NETLINK_AUDIT: u8 = 9;
 const NLMSG_HEADER_BYTES: usize = 16;
 
 impl NetlinkSocket {
-    /// Only the tests create a socket without naming a protocol.
     #[cfg(test)]
     pub(crate) fn new(flags: line_common_linux::SockFlags) -> Self {
         Self::new_with_protocol(flags, u8::MAX)
@@ -78,10 +53,6 @@ impl NetlinkSocket {
         }
     }
 
-    /// `bind(2)`: stores whatever `(nl_pid, nl_groups)` the guest provides. `nl_pid == 0` means
-    /// "auto-assign", matching real Linux. No real validation is possible or needed -- there is
-    /// no real netlink routing table this socket could conflict with.
-    // Kept fallible: the shared socket dispatch calls every bind-style op through `Result`.
     #[allow(clippy::unnecessary_wraps)]
     pub(crate) fn bind(&self, nl_pid: u32, nl_groups: u32) -> Result<(), Errno> {
         let assigned_pid = if nl_pid == 0 {
@@ -94,8 +65,6 @@ impl NetlinkSocket {
         Ok(())
     }
 
-    /// `getsockname(2)`: echoes back the bound address, or `(0, 0)` if never explicitly bound
-    /// (matching real Linux's unbound-socket `getsockname` behavior).
     pub(crate) fn local_addr(&self) -> (u32, u32) {
         (
             self.bound_pid.load(Ordering::Relaxed),
@@ -103,10 +72,6 @@ impl NetlinkSocket {
         )
     }
 
-    /// `sendmsg`/`write`-family. On a `NETLINK_ROUTE` socket the synthetic kernel answers the
-    /// link/address/route dump requests (the only ones this guest's fixed interface set can
-    /// meaningfully serve); everything else is accepted and discarded.
-    // Kept fallible: the shared socket dispatch calls every send-style op through `Result`.
     #[allow(clippy::unnecessary_wraps)]
     pub(crate) fn send(&self, data: &[u8]) -> Result<usize, Errno> {
         if self.protocol == NETLINK_ROUTE {
@@ -125,7 +90,7 @@ impl NetlinkSocket {
         if flags & NLM_F_ACK == 0 {
             return;
         }
-        #[allow(clippy::cast_possible_truncation)] // a constant 36, far below u32::MAX
+        #[allow(clippy::cast_possible_truncation)]
         let acknowledgement_len = (NLMSG_HEADER_BYTES + 4 + NLMSG_HEADER_BYTES) as u32;
         let mut reply = Vec::with_capacity(acknowledgement_len as usize);
         reply.extend_from_slice(&acknowledgement_len.to_le_bytes());
@@ -138,14 +103,11 @@ impl NetlinkSocket {
         self.queue(reply);
     }
 
-    /// Only the tests receive without flags.
     #[cfg(test)]
     pub(crate) fn recv(&self, buf: &mut [u8]) -> Result<usize, Errno> {
         self.receive(buf, line_common_linux::ReceiveFlags::empty())
     }
 
-    /// `recvmsg`/`read`-family: pops one queued reply datagram into `buf` (`MSG_PEEK` leaves it
-    /// queued, `MSG_DONTWAIT` turns an empty queue into `EAGAIN`).
     pub(crate) fn receive(
         &self,
         buf: &mut [u8],
@@ -230,9 +192,6 @@ impl NetlinkSocket {
 
 impl IOPollable for NetlinkSocket {
     fn check_io_events(&self) -> Events {
-        // Always writable (sends are discarded, never block), never readable (no real event
-        // source ever produces data) -- matches this module's own documented static-device-set
-        // rationale.
         if self.rx.lock().is_empty() {
             Events::OUT
         } else {
@@ -257,7 +216,6 @@ const RTM_GETLINK: u16 = 18;
 const RTM_GETADDR: u16 = 22;
 const RTM_GETROUTE: u16 = 26;
 
-/// The fixed interface set every guest sees: loopback and one ethernet device on the TUN network.
 struct Iface {
     index: u32,
     name: &'static [u8],
@@ -275,7 +233,6 @@ fn ifaces() -> [Iface; 2] {
         Iface {
             index: 1,
             name: b"lo\0",
-            // IFF_UP | IFF_LOOPBACK | IFF_RUNNING
             flags: 0x1 | 0x8 | 0x40,
             mtu: 65536,
             mac: [0; 6],
@@ -287,7 +244,6 @@ fn ifaces() -> [Iface; 2] {
         Iface {
             index: 2,
             name: b"eth0\0",
-            // IFF_UP | IFF_BROADCAST | IFF_RUNNING | IFF_MULTICAST
             flags: 0x1 | 0x2 | 0x40 | 0x1000,
             mtu: 1500,
             mac: [0x02, 0x24, 0x74, 0x20, 0x00, 0x02],
@@ -299,7 +255,6 @@ fn ifaces() -> [Iface; 2] {
     ]
 }
 
-// Netlink message lengths and ports are small by construction; the `as` casts are the wire format.
 #[allow(clippy::cast_possible_truncation)]
 fn push_hdr(
     out: &mut alloc::vec::Vec<u8>,
@@ -318,7 +273,6 @@ fn push_hdr(
     body(out);
 }
 
-// Route attribute payloads are a few bytes each; the `as u16` is the wire length field.
 #[allow(clippy::cast_possible_truncation)]
 fn attr(b: &mut alloc::vec::Vec<u8>, ty: u16, payload: &[u8]) {
     b.extend_from_slice(&((4 + payload.len()) as u16).to_ne_bytes());
@@ -383,7 +337,6 @@ fn route_addrs(out: &mut alloc::vec::Vec<u8>, seq: u32, port: u32) {
     done(out, seq, port);
 }
 
-/// One route as `(dst_len, dst, gateway, scope, oif)`.
 type RouteSpec = (u8, [u8; 4], Option<[u8; 4]>, u8, u32);
 
 fn route_routes(out: &mut alloc::vec::Vec<u8>, seq: u32, port: u32) {
@@ -395,7 +348,6 @@ fn route_routes(out: &mut alloc::vec::Vec<u8>, seq: u32, port: u32) {
     ];
     for (dst_len, dst, gateway, scope, oif) in routes {
         let mut fixed = alloc::vec::Vec::new();
-        // family, dst_len, src_len, tos, table, protocol(boot=3), scope, type(unicast=1), flags
         fixed.extend_from_slice(&[2, dst_len, 0, 0, 254, 3, scope, 1]);
         fixed.extend_from_slice(&0u32.to_ne_bytes());
         let mut a = alloc::vec::Vec::new();

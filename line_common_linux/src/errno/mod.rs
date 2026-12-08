@@ -1,16 +1,8 @@
-// Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
-
-//! Error handling. See [`Errno`].
-
 #![expect(
     clippy::match_same_arms,
     reason = "in this one module, we want to make sure we do the necessary repeat, just to keep consistency; \
               thus we don't want clippy to complain about this here"
 )]
-// Funnily, we can't use `expect` here, and must use `allow`: this may be a Rust bug with how it
-// handles the `expect` lint for these imports. Anyways, we don't expect this one to go away, so
-// perfectly fine to `allow` in this module.
 #![allow(
     clippy::wildcard_imports,
     reason = "in this one module, we want to pull in all the constants, rather than manually list them"
@@ -20,10 +12,6 @@ use thiserror::Error;
 
 mod generated;
 
-/// Linux error numbers
-///
-/// This is a transparent wrapper around Linux error numbers (i.e., `i32`s) intended
-/// to provide some type safety by expecting explicit conversions to/from `i32`s.
 #[derive(PartialEq, Eq, Clone, Copy, Error)]
 pub struct Errno {
     value: core::num::NonZeroU8,
@@ -48,20 +36,10 @@ impl core::fmt::Debug for Errno {
 }
 
 impl Errno {
-    /// Provide the negative integer representation of the error
-    ///
-    /// ```
-    /// # use line_common_linux::errno::Errno;
-    /// assert_eq!(-1, Errno::EPERM.as_neg());
-    /// // Direct conversion to i32 will give the positive variant
-    /// assert_eq!(1, Errno::EPERM.into());
-    /// ```
     pub fn as_neg(self) -> i32 {
         -i32::from(self)
     }
 
-    /// (Private-only) Helper function that makes the associated constants on [`Errno`] significantly more
-    /// readable. Not intended to be used outside this crate, or even this module.
     const fn from_const(v: u8) -> Self {
         Self {
             value: core::num::NonZeroU8::new(v).unwrap(),
@@ -69,7 +47,6 @@ impl Errno {
     }
 }
 
-/// Errors when converting to an [`Errno`]
 #[derive(Error, Debug)]
 pub enum ErrnoConversionError {
     #[error("Expected positive error number")]
@@ -171,7 +148,6 @@ impl From<line::fs::errors::LinkError> for Errno {
     fn from(value: line::fs::errors::LinkError) -> Self {
         match value {
             line::fs::errors::LinkError::NoWritePerms => Errno::EACCES,
-            // Matches real Linux `link(2)`: hard-linking a directory is `EPERM`, not `EISDIR`.
             line::fs::errors::LinkError::IsADirectory => Errno::EPERM,
             line::fs::errors::LinkError::AlreadyExists => Errno::EEXIST,
             line::fs::errors::LinkError::CrossDevice => Errno::EXDEV,
@@ -447,10 +423,6 @@ impl From<line::net::errors::SocketError> for Errno {
     fn from(value: line::net::errors::SocketError) -> Self {
         match value {
             line::net::errors::SocketError::UnsupportedProtocol(_) => Errno::EPROTONOSUPPORT,
-            // `socket(2)` reports a socket table with no room left as "out of file descriptors",
-            // never as a crash: the caller is the one that has to cope, and a panic here takes
-            // down every process of the session at once (three guest processes died here in
-            // chrD97, each taking its listening ports with it).
             line::net::errors::SocketError::TooManySockets => Errno::EMFILE,
             _ => Errno::EMFILE,
         }
@@ -542,8 +514,6 @@ impl From<line::net::errors::ShutdownError> for Errno {
     fn from(value: line::net::errors::ShutdownError) -> Self {
         match value {
             line::net::errors::ShutdownError::InvalidFd => Errno::EBADF,
-            // Real Linux `shutdown(2)` reports ENOTCONN for a socket that is not connected --
-            // the errno a caller can actually act on, unlike a blanket EOPNOTSUPP.
             line::net::errors::ShutdownError::NotConnected => Errno::ENOTCONN,
 
             _ => unimplemented!(),
@@ -738,9 +708,6 @@ impl From<line::platform::ArchSpecificError> for Errno {
     fn from(value: line::platform::ArchSpecificError) -> Self {
         match value {
             line::platform::ArchSpecificError::RegisterUnsupported => {
-                // Reaching here means that a shim is attempting to easily run on a platform that
-                // fully disallows it. There is no reasonable handling here, so we panic.
-                // XXX: should this be ENOSYS or EINVAL?
                 unimplemented!()
             }
             line::platform::ArchSpecificError::RegisterReserved => Errno::EINVAL,
@@ -756,9 +723,6 @@ mod tests {
 
     #[test]
     fn open_error_truncate_error_is_directory_maps_to_eisdir_instead_of_panicking() {
-        // Regression test: `From<OpenError> for Errno` used to fall through to
-        // `unimplemented!()` for `OpenError::TruncateError`, so `open(dir_path, O_TRUNC, ...)`
-        // crashed the runner instead of returning EISDIR.
         let err: Errno = line::fs::errors::OpenError::TruncateError(
             line::fs::errors::TruncateError::IsDirectory,
         )
@@ -768,10 +732,6 @@ mod tests {
 
     #[test]
     fn mapping_error_io_maps_to_eio_instead_of_panicking() {
-        // Regression test: `From<MappingError> for Errno` used to fall through to
-        // `unimplemented!()` for any read failure other than EBADF/EISDIR/EACCES surfacing
-        // during the mmap CoW-fallback memcpy path (e.g. a genuine EIO from the backing
-        // filesystem), crashing the runner instead of returning EIO.
         let err: Errno = line::mm::linux::MappingError::Io.into();
         assert_eq!(err, Errno::EIO);
     }

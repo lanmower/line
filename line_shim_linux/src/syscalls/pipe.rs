@@ -1,12 +1,3 @@
-// Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
-
-//! Linux ABI glue for the generic Line pipe subsystem.
-//!
-//! `line::pipes` owns the in-process pipe buffer, endpoint, and readiness
-//! mechanics. This module owns Linux-specific presentation: `pipe2` flags,
-//! raw-fd metadata, `fcntl` status flags, and errno mapping.
-
 use core::num::NonZero;
 
 use line::{
@@ -19,24 +10,11 @@ use line_common_linux::{FileDescriptorFlags, InodeType, errno::Errno};
 
 use crate::{GlobalStateHandle, ShimFS, ShimPlatform};
 
-/// Matches real Linux's default pipe capacity before any `fcntl(F_SETPIPE_SZ)`
-/// resize (16 pages on a 4KiB-page system -- see `man 7 pipe`). The previous
-/// 1 MiB default cost 16x this in physically-backed ring-buffer bytes for
-/// every pipe a guest opened, whether or not it ever needed the space.
 const DEFAULT_PIPE_BUF_SIZE: usize = 65536;
 
-/// Status flags for Linux pipe file descriptions.
-///
-/// Access mode and Linux status flags are shim ABI state. The generic pipe
-/// backend only needs the subset that affects pipe behavior, such as
-/// nonblocking mode.
 #[derive(Clone)]
 pub(crate) struct PipeStatusFlags(OFlags);
 
-/// Both ends of a freshly created Linux pipe.
-///
-/// `PipeFd` does not release the pipe on `Drop`; ends must either be inserted
-/// into the fd table or explicitly released via `GlobalState::close_linux_pipe`.
 pub(crate) struct LinuxPipeEnds<Platform: ShimPlatform> {
     pub(crate) reader: PipeFd<Platform>,
     pub(crate) writer: PipeFd<Platform>,
@@ -55,24 +33,15 @@ impl<Platform: ShimPlatform, FS: ShimFS> GlobalStateHandle<Platform, FS> {
             }
             pipe_flags.set(Flags::NON_BLOCKING, flags.contains(OFlags::NONBLOCK));
             if flags.contains(OFlags::DIRECT) {
-                // O_DIRECT ("packet mode": each write()'s bytes become one atomic, boundary-
-                // preserving unit for read(), like a datagram socket) isn't implemented -- this
-                // shim's pipe only offers ordinary byte-stream semantics. Real Linux returns
-                // EINVAL for a pipe2() flag combination it can't honor (see the identical
-                // rejection just above for any flag outside CLOEXEC|NONBLOCK|DIRECT), which is
-                // exactly what should happen here instead of panicking.
                 log_unsupported!("pipe2 with O_DIRECT");
                 return Err(Errno::EINVAL);
             }
             (pipe_flags, flags.contains(OFlags::CLOEXEC))
         };
 
-        let (writer, reader) = self.pipes().create_pipe(
-            DEFAULT_PIPE_BUF_SIZE,
-            pipe_flags,
-            // See `man 7 pipe` for `PIPE_BUF`. On Linux, this is 4096.
-            NonZero::new(4096),
-        );
+        let (writer, reader) =
+            self.pipes()
+                .create_pipe(DEFAULT_PIPE_BUF_SIZE, pipe_flags, NonZero::new(4096));
 
         let initial_status = OFlags::from(pipe_flags);
         {

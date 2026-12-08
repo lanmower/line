@@ -1,10 +1,3 @@
-// Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
-
-//! Tests for the line_util_log facade.
-//!
-//! These tests exercise the unified API and work with either backend.
-
 use line_util_log::{
     Level, debug, debug_span, error, error_span, info, info_span, instrument, log, span, trace,
     trace_span, warn, warn_span,

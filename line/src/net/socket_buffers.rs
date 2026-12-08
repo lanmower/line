@@ -1,19 +1,3 @@
-// Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
-
-//! Socket ring-buffer storage that lives in the shared kernel arena.
-//!
-//! `Network` (and its `smoltcp` socket table) is one object shared by every process of a
-//! cross-process-fork family, and every process runs the network poll over ALL sockets. A socket's
-//! RX/TX buffers used to be ordinary `Vec`s on the CREATING process's private heap, so any other
-//! process polling that socket dereferenced a pointer meaningless in its own address space (a
-//! `STATUS_ACCESS_VIOLATION` in `RingBuffer::write_unallocated` the moment a second process
-//! touched a TCP socket the first had created). Buffers are instead carved from fixed slot pools
-//! placed once, at `Network::new`, in the shared kernel arena (see
-//! `SharedKernelStateProvider::shared_kernel_arena_alloc_bytes`: session-lifetime, never freed --
-//! which is why this is a pool with a free bitmap rather than per-socket allocation). All access
-//! is under the `Network` lock.
-
 use core::alloc::Layout;
 
 use smoltcp::iface::SocketHandle;
@@ -23,9 +7,6 @@ use smoltcp::storage::{PacketBuffer, PacketMetadata, RingBuffer};
 use super::{MAX_PACKET_COUNT, MAX_SOCKETS, SOCKET_RING_SIZE};
 use crate::platform::SharedKernelStateProvider;
 
-// Two data slots per TCP socket (rx + tx), so `MAX_DATA_SLOTS / 2` TCP sockets fit: sized to
-// `MAX_SOCKETS` so the pool stops being the binding limit, at the same 16 MiB the old 256x64KiB
-// pool cost -- see `SOCKET_RING_SIZE`'s own doc comment for the measurement behind it.
 const MAX_DATA_SLOTS: usize = 2 * MAX_SOCKETS;
 const MAX_META_SLOTS: usize = 64;
 const META_SLOT_SIZE: usize = 4096;
@@ -44,9 +25,6 @@ struct Pool<const N: usize> {
 }
 
 impl<const N: usize> Pool<N> {
-    /// Places up to `N` slots in the shared arena, halving the request until the arena can hold
-    /// it. A pool that gets nothing has zero slots, so socket creation fails with an ordinary
-    /// error instead of panicking.
     fn new<P: SharedKernelStateProvider>(platform: &P, slot_size: usize) -> Self {
         let mut slots = N;
         while slots > 0 {
@@ -73,9 +51,6 @@ impl<const N: usize> Pool<N> {
     fn alloc(&mut self) -> Option<(u16, &'static mut [u8])> {
         let idx = self.used[..self.slots].iter().position(|used| !*used)?;
         self.used[idx] = true;
-        // SAFETY: `base..base + slots * slot_size` is a live shared-arena allocation that is never
-        // freed, `idx < slots`, and `used[idx]` was just set so no other `&mut` to this slot
-        // exists until `free` clears it.
         let slot = unsafe {
             core::slice::from_raw_parts_mut(
                 (self.base + idx * self.slot_size) as *mut u8,
@@ -97,7 +72,6 @@ impl<const N: usize> Pool<N> {
     }
 }
 
-/// The pool slots one socket holds.
 #[derive(Clone, Copy)]
 pub(crate) struct Claim {
     data: [u16; 4],
@@ -152,15 +126,11 @@ impl SocketBuffers {
         )]
         let ptr = slot.as_mut_ptr().cast::<PacketMetadata<udp::UdpMetadata>>();
         for i in 0..MAX_PACKET_COUNT {
-            // SAFETY: the slot is `META_SLOT_SIZE` bytes, aligned to `SLOT_ALIGN`, and the const
-            // assertions above guarantee `MAX_PACKET_COUNT` entries fit with valid alignment.
             unsafe { ptr.add(i).write(PacketMetadata::EMPTY) };
         }
-        // SAFETY: `ptr` names `MAX_PACKET_COUNT` initialized entries in a slot only this claim owns.
         Some(unsafe { core::slice::from_raw_parts_mut(ptr, MAX_PACKET_COUNT) })
     }
 
-    /// RX and TX ring buffers for a TCP socket, or `None` when the pool is exhausted.
     pub(crate) fn tcp(
         &mut self,
     ) -> Option<(RingBuffer<'static, u8>, RingBuffer<'static, u8>, Claim)> {
@@ -175,7 +145,6 @@ impl SocketBuffers {
         }
     }
 
-    /// RX and TX packet buffers for a UDP socket, or `None` when a pool is exhausted.
     pub(crate) fn udp(
         &mut self,
     ) -> Option<(
@@ -196,7 +165,6 @@ impl SocketBuffers {
         }
     }
 
-    /// Records that `handle` owns `claim`, so removing the socket returns its slots.
     pub(crate) fn adopt(&mut self, handle: SocketHandle, claim: Claim) {
         self.release(handle);
         if let Some(slot) = self.owners.iter_mut().find(|o| o.is_none()) {
@@ -206,7 +174,6 @@ impl SocketBuffers {
         }
     }
 
-    /// Returns the slots `handle` holds (no-op when it holds none).
     pub(crate) fn release(&mut self, handle: SocketHandle) {
         let claim = self
             .owners
@@ -218,7 +185,6 @@ impl SocketBuffers {
         }
     }
 
-    /// Returns a claim's slots to the pools.
     pub(crate) fn abandon(&mut self, claim: Claim) {
         for idx in &claim.data[..usize::from(claim.ndata)] {
             self.data.free(*idx);
@@ -228,32 +194,9 @@ impl SocketBuffers {
         }
     }
 
-    /// Frees everything (the whole socket table was just wiped).
     pub(crate) fn reset(&mut self) {
         self.data.reset();
         self.meta.reset();
         self.owners = core::array::from_fn(|_| None);
-    }
-
-    /// `(data_granted, data_used, meta_granted, meta_used, owners)`.
-    ///
-    /// `data_granted`/`meta_granted` are what the arena actually gave this pool, which
-    /// [`Pool::new`] halves until the allocation fits and which can therefore be far below
-    /// `MAX_DATA_SLOTS`/`MAX_META_SLOTS` under arena pressure -- a refill that fails "because the
-    /// pool is exhausted" can mean the pool was never bigger than a handful of slots.
-    pub(crate) fn occupancy(&self) -> (usize, usize, usize, usize, usize) {
-        (
-            self.data.slots,
-            self.data.used[..self.data.slots]
-                .iter()
-                .filter(|u| **u)
-                .count(),
-            self.meta.slots,
-            self.meta.used[..self.meta.slots]
-                .iter()
-                .filter(|u| **u)
-                .count(),
-            self.owners.iter().filter(|o| o.is_some()).count(),
-        )
     }
 }

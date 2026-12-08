@@ -1,8 +1,3 @@
-// Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
-
-//! Event file for notification
-
 use core::sync::atomic::AtomicU32;
 
 use line::{
@@ -29,22 +24,12 @@ impl<Platform: ShimPlatform> FdEnabledSubsystemEntry for EventFile<Platform> {}
 
 pub(crate) struct EventFile<Platform: RawSyncPrimitivesProvider + TimeProvider> {
     counter: line::sync::Mutex<Platform, u64>,
-    /// File status flags (see [`OFlags::STATUS_FLAGS_MASK`])
     status: AtomicU32,
     semaphore: bool,
     pollee: Pollee<Platform>,
 }
 
 impl<Platform: RawSyncPrimitivesProvider + TimeProvider> EventFile<Platform> {
-    /// This eventfd's entire guest-visible state: the counter, and the flags that shape how it
-    /// behaves.
-    ///
-    /// Exists so a cross-process `fork()` can carry an eventfd to its child. An eventfd is a
-    /// 64-bit counter plus two behaviour bits -- there is no OS object behind it and nothing else
-    /// to reproduce -- which makes it the cheapest of the subsystems that were blocking that path
-    /// (see `Task::try_cross_process_fork`'s uncarriable-kinds report). GLib arms one per main-loop
-    /// wakeup, so a desktop process holds several at all times, and any one of them was enough to
-    /// force the whole fork onto the thread-based relocating fallback.
     pub(crate) fn fork_state(&self) -> (u64, EfdFlags) {
         let mut flags = EfdFlags::empty();
         flags.set(
@@ -96,8 +81,6 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> EventFile<Platform> {
     fn try_write(&self, value: u64) -> Result<usize, TryOpError<Errno>> {
         let mut counter = self.counter.lock();
         if let Some(new_value) = (*counter).checked_add(value) {
-            // The maximum value that may be stored in the counter is the largest unsigned
-            // 64-bit value minus 1 (i.e., 0xfffffffffffffffe)
             if new_value != u64::MAX {
                 *counter = new_value;
                 drop(counter);
@@ -130,8 +113,6 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> IOPollable for EventFil
         if *counter != 0 {
             events |= Events::IN;
         }
-        // if it is possible to write a value of at least "1"
-        // without blocking, the file is writable
         let is_writable = *counter < u64::MAX - 1;
         if is_writable {
             events |= Events::OUT;
@@ -188,17 +169,14 @@ mod tests {
             copied_eventfd
                 .write(&WaitState::new(platform()).context(), 1)
                 .unwrap();
-            // block until the first read finishes
             copied_eventfd
                 .write(&WaitState::new(platform()).context(), u64::MAX - 1)
                 .unwrap();
         });
 
-        // block until the first write
         let ret = eventfd.read(&WaitState::new(platform()).context()).unwrap();
         assert_eq!(ret, 1);
 
-        // block until the second write
         let ret = eventfd.read(&WaitState::new(platform()).context()).unwrap();
         assert_eq!(ret, u64::MAX - 1);
     }
@@ -230,11 +208,9 @@ mod tests {
         let eventfd = alloc::sync::Arc::new(super::EventFile::new(0, EfdFlags::NONBLOCK));
         let copied_eventfd = eventfd.clone();
         std::thread::spawn(move || {
-            // first write should succeed immediately
             copied_eventfd
                 .write(&WaitState::new(platform()).context(), 1)
                 .unwrap();
-            // block until the first read finishes
             while let Err(e) =
                 copied_eventfd.write(&WaitState::new(platform()).context(), u64::MAX - 1)
             {
@@ -250,19 +226,14 @@ mod tests {
                         assert_eq!(ret, expected_value);
                         break;
                     }
-                    Err(Errno::EAGAIN) => {
-                        // busy wait
-                        // TODO: use poll rather than busy wait
-                    }
+                    Err(Errno::EAGAIN) => {}
                     Err(e) => panic!("Unexpected error: {e:?}"),
                 }
                 core::hint::spin_loop();
             }
         };
 
-        // block until the first write
         read(&eventfd, 1);
-        // block until the second write
         read(&eventfd, u64::MAX - 1);
     }
 }

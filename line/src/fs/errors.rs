@@ -1,8 +1,3 @@
-// Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
-
-//! Possible errors from [`FileSystem`]
-
 #[expect(
     unused_imports,
     reason = "used for doc string links to work out, but not for code"
@@ -11,10 +6,6 @@ use super::FileSystem;
 
 use thiserror::Error;
 
-// XXX(jayb): We probably need to introduce a notion of `Stale` to many/most of these errors, in
-// order to more correctly support network-attached file systems.
-
-/// Possible errors from [`FileSystem::open`]
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum OpenError {
@@ -34,12 +25,10 @@ pub enum OpenError {
     PathError(#[from] PathError),
 }
 
-/// Possible errors from [`FileSystem::close`]
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum CloseError {}
 
-/// Possible errors from [`FileSystem::read`]
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum ReadError {
@@ -53,7 +42,6 @@ pub enum ReadError {
     Io,
 }
 
-/// Possible errors from [`FileSystem::write`]
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum WriteError {
@@ -63,8 +51,6 @@ pub enum WriteError {
     NotAFile,
     #[error("file not open for writing")]
     NotForWriting,
-    /// The file IS writable but this caller may not write it -- `/proc/self/uid_map` outside a user
-    /// namespace owes the caller `EPERM`, and [`Self::NotForWriting`] can only render `EBADF`.
     #[error("operation not permitted")]
     PermissionDenied,
     #[error("the file would be larger than this store can back")]
@@ -73,7 +59,6 @@ pub enum WriteError {
     Io,
 }
 
-/// Possible errors from [`FileSystem::seek`]
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum SeekError {
@@ -91,7 +76,6 @@ pub enum SeekError {
     Io,
 }
 
-/// Possible errors from [`FileSystem::truncate`]
 #[derive(Error, Debug)]
 pub enum TruncateError {
     #[error("fd has been closed already")]
@@ -110,7 +94,6 @@ pub enum TruncateError {
     Io,
 }
 
-/// Possible errors from [`FileSystem::chmod`]
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum ChmodError {
@@ -127,7 +110,6 @@ pub enum ChmodError {
     PathError(#[from] PathError),
 }
 
-/// Possible errors from [`FileSystem::chown`]
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum ChownError {
@@ -144,7 +126,6 @@ pub enum ChownError {
     PathError(#[from] PathError),
 }
 
-/// Possible errors from [`FileSystem::set_times`]
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum SetTimesError {
@@ -161,7 +142,6 @@ pub enum SetTimesError {
     PathError(#[from] PathError),
 }
 
-/// Possible errors from [`FileSystem::unlink`]
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum UnlinkError {
@@ -177,26 +157,17 @@ pub enum UnlinkError {
     PathError(#[from] PathError),
 }
 
-/// Possible errors from [`FileSystem::rename`]
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum RenameError {
-    /// A parent directory (of either `from` or `to`) does not allow write permission.
     #[error("a parent directory does not allow write permission")]
     NoWritePerms,
-    /// `from` names a directory. Directory rename is not currently supported (see
-    /// [`FileSystem::rename`]'s docs).
     #[error("directory rename is not supported")]
     IsADirectory,
-    /// `to` exists and is a directory (regular-file-onto-directory rename is never valid).
     #[error("destination is a directory")]
     DestinationIsADirectory,
-    /// `from` and `to` are not both resolvable within the same filesystem/layer (e.g. `from`
-    /// only exists in a read-only lower layer). Matches Linux's `EXDEV` for cross-filesystem
-    /// rename; callers are expected to fall back to copy+unlink, same as on real Linux.
     #[error("cross-device rename is not supported")]
     CrossDevice,
-    /// The named file resides on a read-only filesystem.
     #[error("the named file resides on a read-only filesystem")]
     ReadOnlyFileSystem,
     #[error("I/O error")]
@@ -205,26 +176,17 @@ pub enum RenameError {
     PathError(#[from] PathError),
 }
 
-/// Possible errors from [`FileSystem::link`]
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum LinkError {
-    /// A parent directory (of `oldpath` or `newpath`) does not allow write permission.
     #[error("a parent directory does not allow write permission")]
     NoWritePerms,
-    /// `oldpath` names a directory. Hard-linking a directory is never valid, matching Linux's
-    /// `link(2)` (`EPERM`).
     #[error("cannot hard-link a directory")]
     IsADirectory,
-    /// `newpath` already exists.
     #[error("file already exists")]
     AlreadyExists,
-    /// `oldpath` and `newpath` are not both resolvable within the same filesystem/layer (e.g.
-    /// `oldpath` only exists in a read-only lower layer). Matches Linux's `EXDEV` for
-    /// cross-filesystem hard links, same rationale as [`RenameError::CrossDevice`].
     #[error("cross-device hard link is not supported")]
     CrossDevice,
-    /// The named file resides on a read-only filesystem.
     #[error("the named file resides on a read-only filesystem")]
     ReadOnlyFileSystem,
     #[error("I/O error")]
@@ -233,17 +195,13 @@ pub enum LinkError {
     PathError(#[from] PathError),
 }
 
-/// Possible errors from [`FileSystem::symlink`]
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum SymlinkError {
-    /// The parent directory does not allow write permission.
     #[error("the parent directory does not allow write permission")]
     NoWritePerms,
-    /// `linkpath` already exists.
     #[error("file already exists")]
     AlreadyExists,
-    /// The named file resides on a read-only filesystem.
     #[error("the named file resides on a read-only filesystem")]
     ReadOnlyFileSystem,
     #[error("I/O error")]
@@ -252,11 +210,9 @@ pub enum SymlinkError {
     PathError(#[from] PathError),
 }
 
-/// Possible errors from [`FileSystem::read_link`]
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum ReadLinkError {
-    /// `path` does not name a symbolic link.
     #[error("not a symbolic link")]
     NotASymlink,
     #[error("I/O error")]
@@ -265,7 +221,6 @@ pub enum ReadLinkError {
     PathError(#[from] PathError),
 }
 
-/// Possible errors from [`FileSystem::mkdir`]
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum MkdirError {
@@ -281,7 +236,6 @@ pub enum MkdirError {
     PathError(#[from] PathError),
 }
 
-/// Possible errors from [`FileSystem::rmdir`]
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum RmdirError {
@@ -303,7 +257,6 @@ pub enum RmdirError {
     PathError(#[from] PathError),
 }
 
-/// Possible errors from [`FileSystem::read_dir`]
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum ReadDirError {
@@ -317,7 +270,6 @@ pub enum ReadDirError {
     Io,
 }
 
-/// Possible errors from [`FileSystem::file_status`]
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum FileStatusError {
@@ -329,7 +281,6 @@ pub enum FileStatusError {
     PathError(#[from] PathError),
 }
 
-/// Possible errors from a backend walk
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum WalkError {
@@ -339,7 +290,6 @@ pub enum WalkError {
     PathError(#[from] PathError),
 }
 
-/// Possible errors in any file-system function due to path errors.
 #[derive(Error, Debug)]
 pub enum PathError {
     #[error("no such file or directory")]
@@ -357,9 +307,6 @@ pub enum PathError {
     MissingComponent,
     #[error("a component used as a directory in pathname is not, in fact, a directory")]
     ComponentNotADirectory,
-    /// Too many levels of symbolic links were encountered while resolving the final path
-    /// component (see [`FileSystem::open`]'s bounded symlink-following). Matches Linux's
-    /// `ELOOP`.
     #[error("too many levels of symbolic links")]
     TooManySymlinkHops,
 }

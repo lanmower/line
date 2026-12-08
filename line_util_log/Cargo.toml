@@ -8,12 +8,8 @@ description = "Logging facade for Line that supports multiple backends"
 default = ["backend_log"]
 backend_log = ["dep:log", "log/kv"]
 backend_tracing = ["dep:tracing"]
-# Shared `tracing-subscriber` bootstrap for binaries that want the standard
-# uptime-timestamped, `LINE_LOG`-env-filtered stderr subscriber this crate's `backend_tracing`
-# callers otherwise each set up by hand.
 tracing_subscriber_init = ["backend_tracing", "dep:tracing-subscriber"]
 
-# Key-value capture features (mirrors log's kv features)
 kv_std = ["log?/kv_std"]
 kv_sval = ["log?/kv_sval"]
 kv_serde = ["log?/kv_serde"]

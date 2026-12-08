@@ -1,6 +1,3 @@
-// Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
-
 use line::fs::{FileSystem as _, Mode, OFlags};
 use line_common_linux::{AtFlags, EfdFlags, FcntlArg, FileDescriptorFlags, errno::Errno};
 use zerocopy::FromBytes as _;
@@ -11,11 +8,9 @@ extern crate std;
 
 const TEST_TAR_FILE: &[u8] = include_bytes!("../../../line/src/fs/test.tar");
 
-/// The concrete platform used by the shim's unit tests.
 #[cfg(target_os = "windows")]
 pub(crate) use line_platform_windows_userland::WindowsUserland as TestPlatform;
 
-/// Returns the process-wide test platform, initializing it once.
 pub(crate) fn test_platform(tun_device_name: Option<&str>) -> &'static TestPlatform {
     static PLATFORM: std::sync::OnceLock<&'static TestPlatform> = std::sync::OnceLock::new();
     PLATFORM.get_or_init(|| {
@@ -24,26 +19,8 @@ pub(crate) fn test_platform(tun_device_name: Option<&str>) -> &'static TestPlatf
     })
 }
 
-/// Stack size for the thread that runs [`crate::LinuxShimBuilder::build`].
-///
-/// `build` constructs `GlobalState` **by value on the stack** -- 796,024 bytes on x86-64, plus a
-/// temporary each for its largest fields (`shared_file_spill` 221 KiB, `sysv_shm` 196 KiB, `net`
-/// 178 KiB, `shared_pty` 89 KiB) in an unoptimized build, so a little over 1.5 MiB of live stack
-/// at its peak. libtest gives every test thread a 2 MiB stack by default, which is *below* that
-/// once the harness's own frames are counted: the first test to reach `build` aborted the whole
-/// process with `fatal runtime error: stack overflow`, discarding every other test's result and
-/// leaving nothing but a thread name as a diagnostic. A real runner's main thread gets 8 MiB, so
-/// run the construction there and let a genuine failure show up as a test failure.
 const BUILD_STACK_SIZE: usize = 8 << 20;
 
-/// Whether this host can actually back a TUN device.
-///
-/// `/dev/net/tun` simply does not exist in an ordinary unprivileged container, and
-/// `TestPlatform::new` panics outright (`failed to open tun device: ENOENT`) when it cannot open
-/// it. A missing host capability is not a shim defect, so tests that need one must skip rather
-/// than fail -- see [`init_tun_platform`]. This probes the device directly instead of asking
-/// `test_platform`, because that one is a process-wide `OnceLock` any earlier test may already
-/// have initialized *without* a TUN device.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn tun_device_available() -> bool {
     #[cfg(any(target_os = "linux", target_vendor = "apple"))]
@@ -54,19 +31,12 @@ pub(crate) fn tun_device_available() -> bool {
             .open("/dev/net/tun")
             .is_ok()
     }
-    // Windows takes no device name at all (`TestPlatform::new()` ignores it), so there is nothing
-    // to probe and nothing to skip -- keep today's behaviour there.
     #[cfg(target_os = "windows")]
     {
         true
     }
 }
 
-/// Whether `prog` is an executable file somewhere on this host's `PATH`.
-///
-/// Same reasoning as [`tun_device_available`]: a test that shells out to a host daemon (`diod`,
-/// for the 9P tests) is testing the shim, not the host's package selection, so a missing daemon
-/// is a skip rather than a failure.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn host_program_available(prog: &str) -> bool {
     let Ok(path) = std::env::var("PATH") else {
@@ -86,8 +56,6 @@ pub(crate) fn host_program_available(prog: &str) -> bool {
     })
 }
 
-/// [`init_platform`] for a test that needs a TUN device: `None` when this host has none, so the
-/// caller can `let Some(task) = ... else { return; }` and report as skipped.
 #[must_use]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn init_tun_platform(
@@ -116,9 +84,6 @@ pub(crate) fn init_platform(
             .expect("Failed to set permissions on root");
     });
     let fs = alloc::sync::Arc::new(shim_builder.default_fs(in_mem_fs, TEST_TAR_FILE.into()));
-    // See `BUILD_STACK_SIZE`: `build` needs more stack than libtest's default 2 MiB gives it.
-    // Only `build` moves to the new thread -- `new_test_task` still runs here, on the thread that
-    // will use the task, so the task's `ThreadHandle` is this thread's.
     let global = std::thread::Builder::new()
         .stack_size(BUILD_STACK_SIZE)
         .spawn(move || shim_builder.build().0)
@@ -129,8 +94,6 @@ pub(crate) fn init_platform(
 
     if tun_device_name.is_some() {
         let global = task.global.clone();
-        // Start a background thread to perform network interaction
-        // Naive implementation for testing purpose only
         std::thread::spawn(move || {
             loop {
                 while global
@@ -162,12 +125,10 @@ fn test_fcntl() {
             .unwrap();
         assert_eq!(task.sys_fcntl(fd, FcntlArg::GETFD).unwrap(), 0);
 
-        // OFlags::RDWR should be ignored
         task.sys_fcntl(fd, FcntlArg::SETFL(OFlags::RDWR)).unwrap();
         assert_eq!(task.sys_fcntl(fd, FcntlArg::GETFL).unwrap(), flags2.bits());
     };
 
-    // Test pipe
     let (read_fd, write_fd) = task
         .sys_pipe2(OFlags::CLOEXEC | OFlags::NONBLOCK)
         .expect("Failed to create pipe");
@@ -176,7 +137,6 @@ fn test_fcntl() {
     let write_fd = i32::try_from(write_fd).unwrap();
     check(write_fd, OFlags::WRONLY | OFlags::NONBLOCK, OFlags::WRONLY);
 
-    // Test eventfd
     let eventfd = task
         .sys_eventfd2(
             0,
@@ -186,7 +146,6 @@ fn test_fcntl() {
     let eventfd = i32::try_from(eventfd).unwrap();
     check(eventfd, OFlags::RDWR | OFlags::NONBLOCK, OFlags::RDWR);
 
-    // Test fcntl with DUPFD
     let fd = task
         .sys_open("/dev/stdin", OFlags::RDONLY, Mode::empty())
         .unwrap();
@@ -215,17 +174,14 @@ fn test_dup() {
         .sys_open("/dev/stdin", OFlags::RDONLY, Mode::empty())
         .unwrap();
     let fd = i32::try_from(fd).unwrap();
-    // test dup
     let fd2 = task.sys_dup(fd, None, None).unwrap();
     let fd2 = i32::try_from(fd2).unwrap();
     assert_eq!(fd + 1, fd2);
 
-    // test dup2
     let fd3 = task.sys_dup(fd2, Some(fd2 + 10), None).unwrap();
     let fd3 = i32::try_from(fd3).unwrap();
     assert_eq!(fd2 + 10, fd3);
 
-    // test dup3
     assert_eq!(
         task.sys_dup(fd3, Some(fd3), Some(OFlags::CLOEXEC)),
         Err(Errno::EINVAL)
@@ -237,12 +193,10 @@ fn test_dup() {
     assert_eq!(fd2 + 10, fd4);
 }
 
-// Note the test was generated by copilot with minor fixes.
 #[test]
 fn test_getdent64() {
     let task = init_platform(None);
 
-    // Create test files in root directory for testing
     let file1_fd = task
         .sys_open(
             "/test_file1.txt",
@@ -263,13 +217,11 @@ fn test_getdent64() {
     task.sys_close(file2_fd.try_into().unwrap())
         .expect("Failed to close test_file2.txt");
 
-    // Open the root directory for testing
     let dir_fd = task
         .sys_open("/", OFlags::RDONLY, Mode::empty())
         .expect("Failed to open root directory");
     let dir_fd = dir_fd.try_into().unwrap();
 
-    // Test 1: Basic functionality - read directory entries
     let mut buffer = alloc::vec![0u8; 4096];
     let bytes_read = task
         .sys_getdirent64(
@@ -285,7 +237,6 @@ fn test_getdent64() {
         "Should not read more than buffer size"
     );
 
-    // Parse the returned entries to verify they are correct
     let mut offset = 0;
     let mut found_entries = alloc::vec::Vec::new();
 
@@ -293,7 +244,6 @@ fn test_getdent64() {
         let (dirent, _) =
             line_common_linux::LinuxDirent64::read_from_prefix(&buffer[offset..]).unwrap();
 
-        // Validate the entry length
         assert!(dirent.len > 0, "Directory entry length must be positive");
         assert!(
             offset + dirent.len as usize <= bytes_read,
@@ -306,7 +256,6 @@ fn test_getdent64() {
             &buffer[start..end]
         };
 
-        // Find the null terminator
         let null_pos = name_bytes
             .iter()
             .position(|&b| b == 0)
@@ -323,7 +272,6 @@ fn test_getdent64() {
         "Should find at least some directory entries"
     );
 
-    // Check that our test files appear in the directory listing
     let mut entry_names: alloc::vec::Vec<alloc::string::String> = found_entries
         .iter()
         .map(|(name, _, _)| name.clone())
@@ -345,7 +293,6 @@ fn test_getdent64() {
         ]
     );
 
-    // Verify that our test files have the correct type (regular file)
     for (name, typ, _) in &found_entries {
         if name == "test_file1.txt" || name == "test_file2.txt" {
             assert_eq!(
@@ -368,7 +315,6 @@ fn test_getdent64() {
     );
     task.sys_close(dir_fd).expect("Failed to close directory");
 
-    // Test 2: Small buffer (should handle partial reads gracefully)
     let dir_fd = task
         .sys_open("/", OFlags::RDONLY, Mode::empty())
         .expect("Failed to open root directory");
@@ -382,9 +328,7 @@ fn test_getdent64() {
         )
         .expect("Failed to read directory entries");
 
-    // Should either succeed with partial data or return 0 if no entry fits
     assert!(bytes <= small_buffer.len(), "Should not exceed buffer size");
-    // If bytes > 0, verify the structure is valid
     if bytes > 0 {
         let (dirent, _) =
             line_common_linux::LinuxDirent64::read_from_prefix(&small_buffer[..bytes]).unwrap();
@@ -395,7 +339,6 @@ fn test_getdent64() {
         assert!(dirent.len > 0, "Entry length should be positive");
     }
 
-    // Test 3: Invalid file descriptor
     let result = task.sys_getdirent64(
         -1,
         UserPtrMut::from_usize(buffer.as_mut_ptr() as usize),
@@ -407,7 +350,6 @@ fn test_getdent64() {
         "Should return EBADF for invalid fd"
     );
 
-    // Test 4: File descriptor pointing to a regular file (not a directory)
     let file1_fd = task
         .sys_open("/test_file1.txt", OFlags::RDONLY, Mode::empty())
         .expect("Failed to open test_file1.txt");
@@ -425,7 +367,6 @@ fn test_getdent64() {
     );
     task.sys_close(file1_fd).expect("Failed to close file");
 
-    // Test 5: Zero-length buffer
     let result = task.sys_getdirent64(
         dir_fd,
         UserPtrMut::from_usize(buffer.as_mut_ptr() as usize),
@@ -439,14 +380,11 @@ fn test_getdent64() {
 
     task.sys_close(dir_fd).expect("Failed to close directory");
 
-    // Test 6: Multiple reads (test directory offset tracking)
-    // Reopen directory to reset position
     let dir_fd2 = task
         .sys_open("/", OFlags::RDONLY, Mode::empty())
         .expect("Failed to reopen root directory");
     let dir_fd2 = dir_fd2.try_into().unwrap();
 
-    // Read entries in smaller chunks to test offset tracking
     let mut all_entries = alloc::vec::Vec::new();
 
     loop {
@@ -460,10 +398,9 @@ fn test_getdent64() {
             .expect("Failed to read directory chunk");
 
         if bytes_read == 0 {
-            break; // End of directory
+            break;
         }
 
-        // Parse entries from this chunk
         let mut offset = 0;
         while offset < bytes_read {
             let (dirent, _) = line_common_linux::LinuxDirent64::read_from_prefix(
@@ -496,7 +433,6 @@ fn test_getdent64() {
         }
     }
 
-    // Verify we still got our expected entries through chunked reading
     all_entries.sort();
     assert_eq!(
         all_entries,
@@ -519,24 +455,19 @@ fn test_getdent64() {
 fn test_umask_behavior() {
     let task = init_platform(None);
 
-    // 1. Capture original mask without changing final state.
-    let orig = task.sys_umask(0).bits(); // sets mask to 0, returns previous
-    let _ = task.sys_umask(orig); // restore original
+    let orig = task.sys_umask(0).bits();
+    let _ = task.sys_umask(orig);
 
-    // We expect the default (from implementation) to be 0o022.
     assert_eq!(orig, 0o022, "Default umask should be 022 (got {orig:03o})");
 
-    // 2. Set a new umask (e.g., 0o077) and verify file creation honors it.
     let prev = task.sys_umask(0o077).bits();
     assert_eq!(prev, orig, "Setting umask should return previous value");
 
-    // Create a file with mode 0o666; with umask 0o077 it should become 0o600.
-    let file_mode = Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::WGRP | Mode::ROTH | Mode::WOTH; // 0o666
+    let file_mode = Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::WGRP | Mode::ROTH | Mode::WOTH;
     let test_file = "/umask_rs_test_file_perm.txt";
     let fd = task
         .sys_open(test_file, OFlags::CREAT | OFlags::WRONLY, file_mode)
         .expect("Failed to create test file with O_CREAT");
-    // Close it (ignore errors)
     let _ = task.sys_close(i32::try_from(fd).unwrap());
 
     let stat_file = task.sys_stat(test_file).expect("stat failed on test file");
@@ -546,7 +477,6 @@ fn test_umask_behavior() {
         "File permission should respect umask (expected 600 got {actual_file_perm:03o})",
     );
 
-    // 3. Create a directory with mode 0o777; with umask 0o077 should become 0o700.
     let dir_mode = (Mode::RWXU | Mode::RWXG | Mode::RWXO).bits();
     let test_dir = "/umask_rs_test_dir";
     task.sys_mkdirat(line_common_linux::AT_FDCWD, test_dir, dir_mode)
@@ -561,16 +491,13 @@ fn test_umask_behavior() {
         "Directory permission should respect umask (expected 700 got {actual_dir_perm:03o})",
     );
 
-    // 4. High bits are ignored: set mask with bits beyond 0o777.
-    // Current mask is 0o077; now set 0o1777 -> stored low 9 bits = 0o777.
     let prev2 = task.sys_umask(0o1777).bits();
     assert_eq!(prev2, 0o077, "Returned previous mask should be 077");
-    let prev3 = task.sys_umask(0).bits(); // fetch current (0o777) and set to 0
+    let prev3 = task.sys_umask(0).bits();
     assert_eq!(
         prev3, 0o777,
         "Only low 9 bits should be retained (expected 777)"
     );
-    // Restore to original
     let _ = task.sys_umask(orig);
 }
 
@@ -580,13 +507,11 @@ fn test_rlimit_nofile() {
 
     let task = crate::syscalls::tests::init_platform(None);
 
-    // 1. Get the current NOFILE limit.
     let cur_lim = task
         .do_prlimit(RlimitResource::NOFILE, None)
         .expect("sys_getrlimit(NOFILE) failed");
     assert!(cur_lim.rlim_max >= cur_lim.rlim_cur, "expected max >= cur");
 
-    // 2. Try to raise hard limit by 1 (should be EPERM and not change state).
     let raise = Rlimit {
         rlim_cur: cur_lim.rlim_cur,
         rlim_max: cur_lim.rlim_max.saturating_add(1),
@@ -596,7 +521,6 @@ fn test_rlimit_nofile() {
         .expect_err("raising NOFILE hard limit should fail");
     assert_eq!(err, Errno::EPERM);
 
-    // 3. Try cur > max (EINVAL).
     let bad_order = Rlimit {
         rlim_cur: cur_lim.rlim_max + 1,
         rlim_max: cur_lim.rlim_max,
@@ -606,7 +530,6 @@ fn test_rlimit_nofile() {
         .expect_err("cur > max should be invalid");
     assert_eq!(err, Errno::EINVAL);
 
-    // 4. Lower soft limit
     let probe_fd = task.sys_dup(0, None, None).expect("probe dup failed");
     let new_lim = Rlimit {
         rlim_cur: probe_fd as usize + 1,
@@ -632,8 +555,6 @@ fn test_rlimit_other_resources_dont_panic_and_have_sane_defaults() {
 
     let task = crate::syscalls::tests::init_platform(None);
 
-    // RLIMIT_SIGPENDING is actually enforced (see SignalQueue::push): a
-    // default of 0 would silently drop every queued/real-time signal.
     let sigpending = task
         .do_prlimit(RlimitResource::SIGPENDING, None)
         .expect("sys_getrlimit(SIGPENDING) failed");
@@ -642,9 +563,6 @@ fn test_rlimit_other_resources_dont_panic_and_have_sane_defaults() {
         "RLIMIT_SIGPENDING must not default to 0"
     );
 
-    // Resources beyond NOFILE/STACK/SIGPENDING used to return EINVAL on get
-    // and panic (`unimplemented!`) on set. Neither should happen now: a
-    // getrlimit should succeed with a sane (non-EINVAL) value...
     let core = task
         .do_prlimit(RlimitResource::CORE, None)
         .expect("sys_getrlimit(CORE) failed");
@@ -654,8 +572,6 @@ fn test_rlimit_other_resources_dont_panic_and_have_sane_defaults() {
         "unenforced resources default to unlimited"
     );
 
-    // ...and a setrlimit for one of these (e.g. what `ulimit -c 0` does)
-    // must not panic the runner, and must be observable on a later get.
     let new_core = Rlimit {
         rlim_cur: 0,
         rlim_max: rlim_t::MAX,
@@ -667,13 +583,10 @@ fn test_rlimit_other_resources_dont_panic_and_have_sane_defaults() {
         .expect("sys_getrlimit(CORE) failed after set");
     assert_eq!(after.rlim_cur, 0);
 
-    // Raising the hard limit above the previous max is still rejected.
     let bad = Rlimit {
         rlim_cur: rlim_t::MAX,
         rlim_max: rlim_t::MAX,
     };
-    // max is already rlim_t::MAX here so this should succeed (not raising);
-    // exercise the actual EPERM path on a resource with a finite max instead.
     task.do_prlimit(RlimitResource::CORE, Some(bad))
         .expect("raising cur to the existing max should succeed");
     let lowered_max = Rlimit {
@@ -697,7 +610,6 @@ fn test_rlimit_other_resources_dont_panic_and_have_sane_defaults() {
 fn test_unlinkat() {
     let task = init_platform(None);
 
-    // 1. Create a regular file and unlink it.
     let file_path = "/unlink_test_file.txt";
     let fd = task
         .sys_open(
@@ -716,7 +628,6 @@ fn test_unlinkat() {
         "File should no longer exist after unlink"
     );
 
-    // 2. Create a directory and attempt to unlink without AT_REMOVEDIR -> EISDIR.
     let dir_path = "/unlink_dir";
     let dir_mode = (Mode::RWXU | Mode::RWXG | Mode::RWXO).bits();
     task.sys_mkdirat(line_common_linux::AT_FDCWD, dir_path, dir_mode)
@@ -727,7 +638,6 @@ fn test_unlinkat() {
         "Unlinking a directory without AT_REMOVEDIR should return EISDIR"
     );
 
-    // 3. Create a non-empty directory and remove with AT_REMOVEDIR -> ENOTEMPTY.
     let nonempty_dir = "/unlink_dir_nonempty";
     task.sys_mkdirat(line_common_linux::AT_FDCWD, nonempty_dir, dir_mode)
         .expect("Failed to create non-empty directory");
@@ -746,7 +656,6 @@ fn test_unlinkat() {
         "Removing a non-empty directory with AT_REMOVEDIR should return ENOTEMPTY"
     );
 
-    // 4. Invalid flag combination: AT_REMOVEDIR | (any other flag) -> EINVAL.
     assert_eq!(
         task.sys_unlinkat(
             0,
@@ -757,7 +666,6 @@ fn test_unlinkat() {
         "Invalid extra flags with AT_REMOVEDIR should return EINVAL"
     );
 
-    // 5. Successfully remove previously created empty directory with AT_REMOVEDIR.
     task.sys_unlinkat(0, dir_path, AtFlags::AT_REMOVEDIR)
         .expect("Should remove empty directory with AT_REMOVEDIR");
     assert_eq!(
@@ -766,7 +674,6 @@ fn test_unlinkat() {
         "Directory should no longer exist after removal"
     );
 
-    // 6. Create and remove another empty directory to ensure repeatability.
     let empty_dir2 = "/unlink_empty_dir";
     task.sys_mkdirat(line_common_linux::AT_FDCWD, empty_dir2, dir_mode)
         .expect("Failed to create second empty directory");
@@ -779,9 +686,6 @@ fn test_unlinkat() {
     );
 }
 
-/// Regression test for a bug where readers can be permanently starved on
-/// platforms where `wake_one` does not report whether it actually woke a thread
-/// (e.g. Windows with `WakeByAddressSingle`).
 #[test]
 fn test_rwlock_readers_not_starved_after_writer_handoff() {
     fn join_with_timeout<T>(
@@ -801,38 +705,28 @@ fn test_rwlock_readers_not_starved_after_writer_handoff() {
         handle.join().expect("{thread_name} panicked")
     }
 
-    // Initialize the platform (reuses the global Once-based init).
     let _task = init_platform(None);
     let join_timeout = std::time::Duration::from_secs(5);
 
-    // We run the test many times to increase the probability of hitting the
-    // exact interleaving, since we rely on sleep-based synchronization.
     for _ in 0..200 {
         let lock = alloc::sync::Arc::new(line::sync::RwLock::<TestPlatform, u32>::new(0));
-        // Step 1: W1 acquires the write lock on the main thread.
         let mut w1_guard = lock.write();
 
-        // Step 2: Spawn a reader that will block (READERS_WAITING).
         let lock_r = lock.clone();
         let reader_handle = std::thread::spawn(move || {
             let r = lock_r.read();
             drop(r);
         });
 
-        // Step 3: Spawn W2 that will block (WRITERS_WAITING + other_writers_waiting).
         let lock_w2 = lock.clone();
         let writer_handle = std::thread::spawn(move || {
             let mut w = lock_w2.write();
             *w += 1;
-            // Hold briefly so reader stays blocked during our unlock.
             drop(w);
         });
 
-        // Give both threads time to block and set their waiting bits.
         std::thread::sleep(std::time::Duration::from_millis(10));
 
-        // Step 4: W1 unlocks. This triggers wake_writer_or_readers which
-        // should eventually lead to both W2 and R being served.
         *w1_guard = 42;
         drop(w1_guard);
 
@@ -875,8 +769,6 @@ mod flock_tests {
         let fd2 = open_rw(&task);
 
         assert_eq!(task.sys_flock(fd1, LOCK_EX).unwrap(), 0);
-        // A different open file description on the same file cannot also get the exclusive
-        // lock, and (non-blockingly) fails with EWOULDBLOCK/EAGAIN.
         assert_eq!(
             task.sys_flock(fd2, LOCK_EX | LOCK_NB),
             Err(Errno::EWOULDBLOCK)
@@ -887,7 +779,6 @@ mod flock_tests {
         );
 
         assert_eq!(task.sys_flock(fd1, LOCK_UN).unwrap(), 0);
-        // Now that fd1 released it, fd2 can acquire it.
         assert_eq!(task.sys_flock(fd2, LOCK_EX | LOCK_NB).unwrap(), 0);
     }
 
@@ -900,7 +791,6 @@ mod flock_tests {
         assert_eq!(task.sys_flock(fd1, LOCK_SH | LOCK_NB).unwrap(), 0);
         assert_eq!(task.sys_flock(fd2, LOCK_SH | LOCK_NB).unwrap(), 0);
 
-        // But an exclusive lock still can't be granted while any shared lock is held.
         assert_eq!(
             task.sys_flock(fd1, LOCK_EX | LOCK_NB),
             Err(Errno::EWOULDBLOCK)
@@ -916,18 +806,14 @@ mod flock_tests {
         assert_eq!(task.sys_flock(fd1, LOCK_EX).unwrap(), 0);
         let fd1_dup = i32::try_from(task.sys_dup(fd1, None, None).unwrap()).unwrap();
 
-        // fd1_dup shares fd1's open file description/lock, so re-locking (even exclusively)
-        // through the dup'd fd does not contend with fd1's own held lock.
         assert_eq!(task.sys_flock(fd1_dup, LOCK_EX | LOCK_NB).unwrap(), 0);
         assert_eq!(task.sys_flock(fd1_dup, LOCK_SH | LOCK_NB).unwrap(), 0);
 
-        // A genuinely independent open file description still cannot acquire it.
         assert_eq!(
             task.sys_flock(fd2, LOCK_EX | LOCK_NB),
             Err(Errno::EWOULDBLOCK)
         );
 
-        // Unlocking via the dup'd fd releases the shared open file description's lock.
         assert_eq!(task.sys_flock(fd1_dup, LOCK_UN).unwrap(), 0);
         assert_eq!(task.sys_flock(fd2, LOCK_EX | LOCK_NB).unwrap(), 0);
     }
@@ -941,8 +827,6 @@ mod flock_tests {
         assert_eq!(task.sys_flock(fd1, LOCK_EX).unwrap(), 0);
         task.sys_close(fd1).unwrap();
 
-        // fd1's open file description is now fully closed, so its lock must have been
-        // released, allowing fd2 to acquire it.
         assert_eq!(task.sys_flock(fd2, LOCK_EX | LOCK_NB).unwrap(), 0);
     }
 
@@ -956,11 +840,6 @@ mod flock_tests {
 
     #[test]
     fn blocking_exclusive_lock_waits_then_succeeds_after_release() {
-        // `Task` is deliberately not `Send`/`Sync` (it represents one thread's execution
-        // context), so this test models two independent processes sharing the same underlying
-        // file the way a real `fork()` would: two separate `Task`s, each with their own fd
-        // table, both built from the same shared `GlobalState` (so they share `flock_registry`)
-        // and the same shared filesystem backend (so they resolve to the same `(dev, ino)`).
         let task1 = init_platform(None);
         let fd1 = open_rw(&task1);
 
@@ -971,7 +850,6 @@ mod flock_tests {
         let waiter = std::thread::spawn(move || {
             let task2 = global2.new_test_task(fs2);
             let fd2 = open_rw(&task2);
-            // Blocks until task1 unlocks.
             task2.sys_flock(fd2, LOCK_EX).unwrap();
         });
 
@@ -982,15 +860,6 @@ mod flock_tests {
     }
 }
 
-/// The cross-process rules a real `fork()` into another host process is otherwise the only way to
-/// observe, exercised directly against the shared table. It keys every holding by
-/// `(host pid, holder id)` and cannot tell how it was called, so distinct `host` arguments are as
-/// good as distinct host processes -- and these are exactly the assertions the per-process registry
-/// `f5d73ff` left behind could not make, because that registry never saw another process's lock.
-///
-/// These build a bare table rather than a whole `GlobalState`: every `GlobalState` a test process
-/// creates takes a ~15 MiB bite out of the one 128 MiB shared kernel arena it lives in and never
-/// gives it back, and these tests need the table, not the shim around it.
 mod shared_flock_tests {
     extern crate std;
 
@@ -1000,10 +869,6 @@ mod shared_flock_tests {
 
     type Table = crate::syscalls::file::SharedFlockTable<TestPlatform>;
 
-    /// One table for the whole module, deliberately OFF the shared arena: every `GlobalState` a test
-    /// process builds costs ~15 MiB of the one 128 MiB shared kernel arena and never gives it back,
-    /// so the six `flock_tests` in this file already sit at the edge of what one test process can
-    /// afford. The tests stay independent by each locking a different `(dev, path)`.
     fn table() -> &'static Table {
         static TABLE: std::sync::OnceLock<Table> = std::sync::OnceLock::new();
         TABLE.get_or_init(|| {
@@ -1016,10 +881,6 @@ mod shared_flock_tests {
         })
     }
 
-    /// A distinct key per test, so the shared table above cannot make them interfere. A PATH, not
-    /// an inode number: the table keys on the path because `ino` is renumbered by a cross-process
-    /// `fork()` child's filesystem rebuild (see `SharedFlockSlot`'s own doc comment) -- so these
-    /// tests key it the way production has to.
     fn key(n: usize) -> (usize, std::vec::Vec<u8>) {
         (0x00f1_00d0, std::format!("/tmp/lock-{n}").into_bytes())
     }
@@ -1031,8 +892,6 @@ mod shared_flock_tests {
         let (dev, path) = key(1);
         let never = || false;
 
-        // "Process 1" holds `LOCK_EX`; "process 2" gets neither `LOCK_EX` nor `LOCK_SH`, and
-        // non-blocking `flock(2)` reports that as EWOULDBLOCK.
         assert_eq!(
             table.lock(platform, dev, &path, 1, 100, true, true, &never),
             Some(Ok(()))
@@ -1046,7 +905,6 @@ mod shared_flock_tests {
             Some(Err(Errno::EWOULDBLOCK))
         );
 
-        // Re-locking through the SAME holder is still a no-op conversion, not self-contention.
         assert_eq!(
             table.lock(platform, dev, &path, 1, 100, false, true, &never),
             Some(Ok(()))
@@ -1072,14 +930,11 @@ mod shared_flock_tests {
                 Some(Ok(()))
             );
         }
-        // `LOCK_SH` is compatible with `LOCK_SH`, but any of them blocks a fourth process's
-        // `LOCK_EX`.
         assert_eq!(
             table.lock(platform, dev, &path, 4, 400, true, true, &never),
             Some(Err(Errno::EWOULDBLOCK))
         );
 
-        // Releasing only SOME of them is not enough.
         assert!(table.unlock(dev, &path, 2, 200));
         assert_eq!(
             table.lock(platform, dev, &path, 4, 400, true, true, &never),
@@ -1094,9 +949,6 @@ mod shared_flock_tests {
         );
     }
 
-    /// The other half of the bug: a waiter parked in ANOTHER host process has to be woken by the
-    /// holder's unlock. `Pollee`/`Waker` cannot do that (they are process-local), which is what the
-    /// table's futex word is for.
     #[test]
     fn a_blocking_waiter_in_another_host_process_wakes_on_release() {
         let platform: &'static TestPlatform = test_platform(None);
@@ -1114,8 +966,6 @@ mod shared_flock_tests {
             let waiter =
                 scope.spawn(|| table.lock(platform, dev, &path, 2, 200, true, false, &|| false));
 
-            // Give the waiter time to actually park, so this measures a wakeup and not a race the
-            // waiter won by arriving after the unlock.
             std::thread::sleep(std::time::Duration::from_millis(100));
             assert!(table.unlock(dev, &path, 1, 100));
 
@@ -1202,9 +1052,6 @@ mod utimensat_tests {
 
         let stat = task.sys_stat("/utimensat_now.txt").unwrap();
         let (st_atime, st_mtime) = (stat.st_atime, stat.st_mtime);
-        // We can't assert an exact value, but a freshly-set "now" timestamp should be
-        // (comfortably) nonzero -- this is the direct fix for the "mtime preserved as zero"
-        // symptom this feature exists to address.
         assert!(st_atime > 0);
         assert!(st_mtime > 0);
     }
@@ -1248,7 +1095,6 @@ mod utimensat_tests {
         let task = init_platform(None);
         create_file(&task, "/utimensat_omit.txt");
 
-        // First set explicit values.
         let atime = Timespec {
             tv_sec: 111,
             tv_nsec: 0,
@@ -1265,7 +1111,6 @@ mod utimensat_tests {
         )
         .unwrap();
 
-        // Then omit both -- nothing should change.
         let omit_ts = Timespec {
             tv_sec: 0,
             tv_nsec: u64::try_from(UTIME_OMIT).unwrap(),
@@ -1301,8 +1146,6 @@ mod utimensat_tests {
 
     #[test]
     fn futimens_via_empty_path_and_dirfd() {
-        // `futimens(fd, times)` compiles down to `utimensat(fd, NULL, times, AT_EMPTY_PATH)` in
-        // musl; exercise that exact shape directly against an open fd.
         let task = init_platform(None);
         create_file(&task, "/utimensat_futimens.txt");
         let fd = task
@@ -1335,7 +1178,7 @@ mod utimensat_tests {
 
         let bad = Timespec {
             tv_sec: 0,
-            tv_nsec: 2_000_000_000, // not a valid nanosecond value, and not a sentinel either
+            tv_nsec: 2_000_000_000,
         };
         assert_eq!(
             task.sys_utimensat(

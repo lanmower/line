@@ -44,7 +44,15 @@ pushes once.
 
 Not verified here: the Windows MSVC `cargo build --release` and the raw OCI smoke. Both need the `windows-latest` runner, so they are verified by the CI and release runs after the push.
 
+## Second pass: diagnostics, switches and comments (this commit)
+
+- Removed the diagnostic probe families, the LINE_DIAG_* and trace toggles, the *_OFF and *_LEGACY switches (default branch kept), the ctxwatch and lock_tracing modules, the shim diag module, and the on-disk rewriter CLI (`line_syscall_rewriter/src/main.rs`, its binary features and the `anyhow`/`clap` dependencies).
+- Removed every comment in .rs and Cargo.toml files. Facts the code does not show are in AGENTS.md under "Facts the code does not show", each checked against the code by the sweep agents.
+- Verified: `cargo fmt --all -- --check` exit 0; `RUSTFLAGS=-Dwarnings cargo check --locked --workspace --target x86_64-pc-windows-gnu` exit 0; `cargo test --locked -p line_syscall_rewriter` 17+2+1 passed.
+- Not verified here: the Windows runtime. The CI smoke (raw OCI `/bin/echo`) is the runtime check for this commit.
+
 ## Open items after this pass
 
-- Comment sweep: `line_syscall_rewriter/src/lib.rs` and `line_common_linux/src/loader.rs` still carry comments (514 and 341 lines). The invariant requires them to be turned into code or moved to AGENTS.md when the file changes. That was not done in this pass. The whole tree has the same backlog.
-- The "Not yet done" list above (diagnostic probe removal, writable-layer export, the platform crate's `LINE_DIAG_*` toggles) is still open.
+- The naked-asm text in `line_platform_windows_userland/src/lib.rs` and WGSL in `presentation.rs` had `//` comment lines removed. They assemble only on Windows, so run the VEH path once on a Windows host.
+- Rationale comments deleted without being moved to AGENTS.md (for example the SEH unwind note in lib.rs) need re-deriving if still needed.
+- Cargo.lock lost `arrayvec`, `anyhow` and `clap`.

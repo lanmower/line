@@ -1,8 +1,3 @@
-// Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
-
-//! Polling-related functionality
-
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use alloc::sync::{Arc, Weak};
@@ -20,22 +15,14 @@ use crate::{
 
 static EXTERNAL_WAKE_EPOCH: AtomicU64 = AtomicU64::new(0);
 
-/// Records that something outside this process's own observers changed state (a peer process
-/// wrote to or closed a shared connection). Every [`WaitContext::wait_on_events`] waiter in this
-/// process treats the bump as "re-run `try_op` now"; the caller must also wake the waiting
-/// threads ([`crate::event::wait::ThreadHandle::wake_if_waiting`]).
 pub fn bump_external_wake_epoch() {
     EXTERNAL_WAKE_EPOCH.fetch_add(1, Ordering::AcqRel);
 }
 
-/// A pollable entity that can be observed for events.
-///
-/// This supports polling, waiting, and notifications for observers.
 pub struct Pollee<Platform: RawSyncPrimitivesProvider> {
     subject: Subject<Events, Events, Platform>,
 }
 
-/// The result of a tried operation.
 #[derive(Error, Debug)]
 pub enum TryOpError<E> {
     #[error("operation should be retried")]
@@ -47,15 +34,6 @@ pub enum TryOpError<E> {
 }
 
 impl<Platform: RawSyncPrimitivesProvider + TimeProvider> WaitContext<'_, Platform> {
-    /// Run `try_op` until it returns a non-`TryAgain` result, waiting after
-    /// each `TryAgain`.
-    ///
-    /// If `nonblock` is true, returns `TryAgain` instead of waiting.
-    ///
-    /// If `try_op` returns `TryAgain`, the thread will be woken to try again
-    /// when the observer, registered via the call to `register_observer`, is
-    /// called with events that match the given `events` filter (or an event in
-    /// `Events::ALWAYS_POLLED`).
     pub fn wait_on_events<R, E>(
         &self,
         nonblock: bool,
@@ -66,22 +44,17 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> WaitContext<'_, Platfor
     where
         Platform: RawSyncPrimitivesProvider + TimeProvider,
     {
-        // Try once before allocating and registering the observer.
         match try_op() {
             Err(TryOpError::TryAgain) if !nonblock => {}
             ret => return ret,
         }
         let observer = Arc::new(PolleeObserver::new(self.waker().clone()));
-        // FUTURE: have `register_observer` return the current ready events so
-        // that we can skip calling `try_op` again if we are not yet ready.
         register_observer(
             Arc::downgrade(&observer) as _,
             events | Events::ALWAYS_POLLED,
         )
         .map_err(TryOpError::Other)?;
         loop {
-            // Read before `try_op` so a bump landing between the two is seen as "changed" below
-            // rather than lost.
             let seen_epoch = EXTERNAL_WAKE_EPOCH.load(Ordering::Acquire);
             match try_op() {
                 Err(TryOpError::TryAgain) => {}
@@ -93,8 +66,6 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> WaitContext<'_, Platfor
                 Ok(()) => {}
                 Err(err) => return Err(TryOpError::WaitError(err)),
             }
-            // Reset the observer before calling [`try_op`] again so that we
-            // don't miss a wakeup.
             observer.reset();
         }
     }
@@ -107,22 +78,12 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> Default for Pollee<Plat
 }
 
 impl<Platform: RawSyncPrimitivesProvider + TimeProvider> Pollee<Platform> {
-    /// Create a new pollee.
     pub fn new() -> Self {
         Self {
             subject: Subject::new(),
         }
     }
 
-    /// Run `try_op` until it returns a non-`TryAgain` result, waiting after
-    /// each `TryAgain`.
-    ///
-    /// If `nonblock` is true, returns `TryAgain` instead of waiting.
-    ///
-    /// If `try_op` returns `TryAgain`, the thread will be woken to try again
-    /// when [`notify_observers`](Self::notify_observers) is called with events
-    /// that match the given `events` filter (or an event in
-    /// `Events::ALWAYS_POLLED`).
     pub fn wait<R, E>(
         &self,
         cx: &WaitContext<'_, Platform>,
@@ -141,29 +102,24 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> Pollee<Platform> {
         )
     }
 
-    /// Register an observer for events that satisfy the given `filter`.
     pub fn register_observer(&self, observer: Weak<dyn Observer<Events>>, filter: Events) {
         self.subject
             .register_observer(observer, filter | Events::ALWAYS_POLLED);
     }
 
-    /// Unregister an observer.
     pub fn unregister_observer(&self, observer: Weak<dyn Observer<Events>>) {
         self.subject.unregister_observer(observer);
     }
 
-    /// Whether anything is registered for this pollee's events ([`Subject::has_observers`]).
     pub fn has_observers(&self) -> bool {
         self.subject.has_observers()
     }
 
-    /// Notify all registered observers with the given events.
     pub fn notify_observers(&self, events: Events) {
         self.subject.notify_observers(events);
     }
 }
 
-/// Private observer, used solely to help implement [`WaitContext::wait_on_events`].
 struct PolleeObserver<Platform: RawSyncPrimitivesProvider> {
     ready: AtomicBool,
     waker: super::wait::Waker<Platform>,

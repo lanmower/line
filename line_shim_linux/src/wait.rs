@@ -1,11 +1,3 @@
-// Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
-
-//! Wait state management.
-//!
-//! Use a dedicated module to prevent code from accidentally accessing
-//! `wait_state` without going through `wait_cx()`.
-
 use crate::{ShimFS, ShimPlatform, Task};
 
 pub(crate) struct WaitState<Platform: ShimPlatform>(line::event::wait::WaitState<Platform>);
@@ -15,14 +7,12 @@ impl<Platform: ShimPlatform> WaitState<Platform> {
         WaitState(line::event::wait::WaitState::new(platform))
     }
 
-    /// Returns the thread handle used to interrupt waits.
     pub(crate) fn thread_handle(&self) -> line::event::wait::ThreadHandle<Platform> {
         self.0.thread_handle()
     }
 }
 
 impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
-    /// Returns a wait context to use to perform interruptible waits.
     pub(crate) fn wait_cx(&self) -> line::event::wait::WaitContext<'_, Platform> {
         (*self.wait_state)
             .0
@@ -30,13 +20,10 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
             .with_check_for_interrupt(self)
     }
 
-    /// Marks that the task has just returned from running guest code.
     pub(crate) fn enter_from_guest(&self) {
         (*self.wait_state).0.finish_running_guest();
     }
 
-    /// Prepares to return to run guest code. Returns `false` if the task should
-    /// exit instead.
     #[must_use]
     pub(crate) fn prepare_to_run_guest(&self, ctx: &mut line_common_linux::PtRegs) -> bool {
         (*self.wait_state).0.prepare_to_run_guest(|| {

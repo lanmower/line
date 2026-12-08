@@ -1,6 +1,3 @@
-// Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
-
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use alloc::sync::{Arc, Weak};
@@ -20,10 +17,6 @@ macro_rules! common_functions_for_channel {
             self.endpoint.is_shutdown()
         }
 
-        /// Shuts the endpoint down. Returns `true` only on the call that
-        /// effected the transition (idempotent thereafter — not a fallibility
-        /// signal). The first transition also wakes the peer's pollee so a
-        /// peer blocked in send/recv unblocks immediately.
         pub(crate) fn shutdown(&self) -> bool {
             if self.endpoint.shutdown() {
                 if let Some(peer) = self.peer.upgrade() {
@@ -35,7 +28,6 @@ macro_rules! common_functions_for_channel {
             }
         }
 
-        /// Has the peer (i.e., other end) been shut down?
         pub(crate) fn is_peer_shutdown(&self) -> bool {
             if let Some(peer) = self.peer.upgrade() {
                 peer.is_shutdown()
@@ -65,10 +57,6 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider, T> EndPointer<Platform,
         self.is_shutdown.load(Ordering::Acquire)
     }
 
-    /// Returns `true` on the call that affected the transition so callers can
-    /// gate one-shot side-effects (e.g. peer wake-ups); idempotent thereafter.
-    /// The boolean reports newness, not fallibility — the state is always shut
-    /// down after this call.
     fn shutdown(&self) -> bool {
         !self.is_shutdown.swap(true, Ordering::Release)
     }
@@ -81,12 +69,6 @@ pub(crate) struct ReadEnd<Platform: ShimPlatform, T> {
 
 impl<Platform: ShimPlatform, T> Drop for ReadEnd<Platform, T> {
     fn drop(&mut self) {
-        // Mirrors `line::pipes::WriteEnd`/`ReadEnd`'s own `Drop` impls: without this, a
-        // `UnixConnectedStream` (built on this channel for `socketpair()`-based stdio, e.g.
-        // Node's `child_process.spawn()` piped stdio on some code paths) never notifies its
-        // peer when the last handle to this end goes out of scope, so a peer blocked polling
-        // for `HUP`/`IN` after the writer exits waits forever even though `is_peer_shutdown()`
-        // would already report `true` if it re-checked live state.
         self.shutdown();
     }
 }
@@ -102,23 +84,14 @@ impl<Platform: ShimPlatform, T> ReadEnd<Platform, T> {
         self.endpoint.rb.lock().is_empty()
     }
 
-    /// Folds over every queued item, front to back, without consuming any.
     pub(crate) fn fold_queued<A>(&self, init: A, f: impl FnMut(A, &T) -> A) -> A {
         self.endpoint.rb.lock().iter().fold(init, f)
     }
 
-    /// Peeks at the first item in the channel and conditionally consumes it.
-    ///
-    /// This method allows examining and potentially modifying the first item in the
-    /// channel through a closure. The closure decides whether to consume the item
-    /// by returning a boolean in its result tuple.
     pub(crate) fn peek_and_consume_one<R>(
         &self,
         mut f: impl FnMut(&mut T) -> Result<(bool, R), Errno>,
     ) -> Result<R, Errno> {
-        // Linux preserves bytes already queued when the read side is shut down
-        // (via shutdown(SHUT_RD) or peer close), so consult the buffer before
-        // returning ESHUTDOWN; the caller observes EOF only once the queue drains.
         let is_shutdown = self.is_shutdown() || self.is_peer_shutdown();
         let mut guard = self.endpoint.rb.lock();
         if let Some(item) = guard.first_mut() {
@@ -138,7 +111,6 @@ impl<Platform: ShimPlatform, T> ReadEnd<Platform, T> {
         Err(Errno::EAGAIN)
     }
 
-    /// Lets `f` look at every queued item in order without removing any of them (`MSG_PEEK`).
     pub(crate) fn peek_all<R>(
         &self,
         f: impl FnOnce(&mut dyn Iterator<Item = &T>) -> R,
@@ -166,13 +138,6 @@ pub(crate) struct WriteEnd<Platform: ShimPlatform, T> {
 
 impl<Platform: ShimPlatform, T> Drop for WriteEnd<Platform, T> {
     fn drop(&mut self) {
-        // `WriteEnd` is `Clone` (each raw fd `dup()`'d from a `socketpair()` write end holds
-        // its own `WriteEnd` value sharing the same underlying `endpoint` `Arc`), so only the
-        // clone that drops the LAST reference to `endpoint` represents the real close of the
-        // underlying open file description -- shutting down on every clone's drop would signal
-        // EOF to the peer while sibling fds referencing the same write end are still open.
-        // Mirrors `line::pipes::WriteEnd`/`ReadEnd`'s own `Drop` impls, which don't need this
-        // guard since that module's `WriteEnd`/`ReadEnd` aren't `Clone`.
         if alloc::sync::Arc::strong_count(&self.endpoint) == 1 {
             self.shutdown();
         }
@@ -255,7 +220,6 @@ impl<Platform: ShimPlatform, T> Channel<Platform, T> {
         Self { writer, reader }
     }
 
-    /// Turn the channel into a pair of its read and write ends.
     pub(crate) fn split(self) -> (WriteEnd<Platform, T>, ReadEnd<Platform, T>) {
         let Channel { writer, reader } = self;
         (writer, reader)
@@ -273,7 +237,6 @@ mod tests {
         Channel::<TestPlatform, T>::new(4, Arc::new(Pollee::new()), Arc::new(Pollee::new())).split()
     }
 
-    /// Test observer that flips a flag the first time it is notified.
     struct FlagOnNotify(Arc<AtomicBool>);
     impl Observer<Events> for FlagOnNotify {
         fn on_events(&self, _events: &Events) {
@@ -286,8 +249,6 @@ mod tests {
         let (writer, reader) = split_pair::<u32>();
         writer.try_write_one(42).unwrap();
         reader.shutdown();
-        // Queued bytes must remain readable after shutdown(SHUT_RD): we should
-        // get the 42 first, ESHUTDOWN only once the buffer is empty.
         let got = reader
             .peek_and_consume_one(|x| Ok((true, *x)))
             .expect("queued item must be returned even after self shutdown");
@@ -338,10 +299,6 @@ mod tests {
         assert_eq!(err, Errno::EPIPE);
     }
 
-    /// Regression: `shutdown()` must wake observers on the peer's pollee so a peer blocked
-    /// in send/recv notices the new state without waiting for an unrelated event. HUP is in
-    /// `Events::ALWAYS_POLLED`, so any observer (even one registered with a different mask)
-    /// must be notified.
     #[test]
     fn shutdown_notifies_peer_pollee_hup() {
         let writer_pollee = Arc::new(Pollee::new());
@@ -350,8 +307,6 @@ mod tests {
             Channel::<TestPlatform, u32>::new(4, writer_pollee.clone(), reader_pollee).split();
         let flag = Arc::new(AtomicBool::new(false));
         let observer: Arc<FlagOnNotify> = Arc::new(FlagOnNotify(flag.clone()));
-        // The peer of `reader` is the writer's endpoint, whose pollee is `writer_pollee`;
-        // register the observer there to detect that `reader.shutdown()` reaches it.
         writer_pollee.register_observer(
             Arc::downgrade(&observer) as Weak<dyn Observer<Events>>,
             Events::OUT,

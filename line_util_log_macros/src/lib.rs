@@ -1,11 +1,3 @@
-// Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
-
-//! Procedural macros for `line_util_log`.  Not to be imported directly.
-//!
-//! This crate provides the `#[instrument]` attribute macro for automatically
-//! instrumenting functions with spans.
-
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{ToTokens, quote};
@@ -17,27 +9,17 @@ use syn::{
     token,
 };
 
-/// Specifies which arguments to capture and how.
 #[derive(Debug, Clone)]
 struct CapturedArg {
-    /// The source of the value to capture (and implicit key when no explicit key/value).
     source: CaptureSource,
-    /// The capture mode (e.g., `?` for Debug, `%` for Display).
     capture_mode: Option<CaptureMode>,
-    /// Explicit value expression when `= <expr>` is provided.
-    /// When `Some`, `source` holds the explicit key ident as `CaptureSource::Arg`.
     value_expr: Option<Expr>,
 }
 
-/// Where the captured value comes from.
 #[derive(Debug, Clone)]
 enum CaptureSource {
-    /// A plain function argument, captured by name (also used as explicit key when
-    /// `value_expr` is `Some`).
     Arg(Ident),
-    /// A field on `self`, e.g. `self.value`. The key in the span is the field name.
     SelfField(Ident),
-    /// The entirety of `&self`. The key in the span is `self_`.
     Self_,
 }
 
@@ -87,8 +69,6 @@ impl Parse for CapturedArg {
             None
         };
 
-        // Optional `= <expr>` for an explicit value.  Only valid when the key is a
-        // plain ident (i.e. not a bare `self` or `self.field` source).
         let value_expr = if input.peek(Token![=]) {
             match &source {
                 CaptureSource::Arg(_) => {
@@ -120,19 +100,12 @@ impl Parse for CapturedArg {
     }
 }
 
-/// Arguments to the `#[instrument]` attribute.
 #[derive(Default)]
 struct InstrumentArgs {
-    /// The log level for the span.
     level: Option<Ident>,
-    /// Arguments to capture. If None, capture all non-skipped arguments with Debug.
-    /// Supports plain argument names and `self.field` references for methods.
     fields: Option<Vec<CapturedArg>>,
-    /// Custom span name. If None, use the function name.
     name: Option<String>,
-    /// Arguments to skip from automatic capture.
     skip: Vec<Ident>,
-    /// Skip all arguments.
     skip_all: bool,
 }
 
@@ -187,82 +160,6 @@ impl Parse for InstrumentArgs {
     }
 }
 
-/// Instruments a function with a span that is entered on function entry and
-/// exited on function return.
-///
-/// # Arguments
-///
-/// - `level` - The log level for the span (e.g., `info`, `debug`, `trace`).
-///   Defaults to `debug` if not specified.
-/// - `fields(...)` - Specific fields to capture as span fields. When `fields(...)` is provided,
-///   only the listed fields are captured; unlisted arguments (including `self` and its fields) are
-///   ignored. Each entry has the form `key [':' mode] ['=' expr]`:
-///   - `key` is an ident, `self`, or `self.field`.
-///   - `mode` is `?`/`debug` for `Debug` or `%`/`display` for `Display`
-///     (defaults to `Debug`).
-///   - When `= expr` is omitted the value is inferred from `key`: a plain
-///     ident reads the same-named fn argument, `self.field` reads that field,
-///     and `self` captures `&self` under the span key `self_`.
-///   - When `= expr` is present, `key` must be a plain ident and `expr` can
-///     be any Rust expression (e.g. `self.bar`, `self`, `some_fn()`).
-/// - `name` - Custom span name. Defaults to the function name.
-/// - `skip(...)` - Arguments to skip from automatic capture. Has no effect on
-///   `self` fields, which are never captured automatically.
-/// - `skip_all` - Skip capturing all arguments.
-///
-/// # Example
-///
-/// ```ignore
-/// use line_util_log::instrument;
-///
-/// // Basic usage - captures all arguments with Debug at info level
-/// #[instrument(level = info)]
-/// fn process_request(request_id: u64, data: &str) {
-///     // ...
-/// }
-///
-/// // Capture specific fields with custom modes
-/// #[instrument(level = debug, fields(id:?, name:%))]
-/// fn handle_user(id: u64, name: &str, password: &str) {
-///     // password is not captured
-/// }
-///
-/// // Capture self fields on a method
-/// #[instrument(level = info, fields(self.id:?, self.name:%))]
-/// fn process(&self) {
-///     // ...
-/// }
-///
-/// // Capture &self entirely on a method
-/// #[instrument(level = debug, fields(self:?))]
-/// fn process(&self) {
-///     // ...
-/// }
-///
-/// // Explicit key with an arbitrary value expression
-/// #[instrument(level = debug, fields(user_id = self.id, name:% = self.name))]
-/// fn process(&self) {
-///     // user_id key uses Debug (default), name key uses Display
-/// }
-///
-/// // Rename an argument in the span
-/// #[instrument(level = info, fields(request = req))]
-/// fn handle(req: &Request) {
-///     // ...
-/// }
-///
-/// // Skip specific arguments
-/// #[instrument(level = trace, skip(sensitive_data))]
-/// fn process(input: &str, sensitive_data: &[u8]) {
-///     // ...
-/// }
-///
-/// // Custom span name
-/// #[instrument(level = info, name = "my_custom_span")]
-/// fn my_function() {
-///     // ...
-/// }
-/// ```
 #[proc_macro_attribute]
 pub fn instrument(attr: TokenStream, item: TokenStream) -> TokenStream {
     let args = parse_macro_input!(attr as InstrumentArgs);
@@ -275,7 +172,6 @@ fn instrument_impl(args: InstrumentArgs, mut input_fn: ItemFn) -> TokenStream2 {
     let fn_name = &input_fn.sig.ident;
     let span_name = args.name.unwrap_or_else(|| fn_name.to_string());
 
-    // Determine the level
     let level = args.level.map_or_else(
         || quote! { ::line_util_log::Level::Debug },
         |l| {
@@ -291,7 +187,6 @@ fn instrument_impl(args: InstrumentArgs, mut input_fn: ItemFn) -> TokenStream2 {
         },
     );
 
-    // Extract function arguments that can be captured
     let fn_args: Vec<(Ident, bool)> = input_fn
         .sig
         .inputs
@@ -307,13 +202,11 @@ fn instrument_impl(args: InstrumentArgs, mut input_fn: ItemFn) -> TokenStream2 {
         })
         .collect();
 
-    // Determine which fields to capture
     let captured_fields: Vec<CapturedArg> = if args.skip_all {
         Vec::new()
     } else if let Some(fields) = args.fields {
         fields
     } else {
-        // Capture all non-skipped arguments with Debug
         fn_args
             .iter()
             .filter(|(name, _)| !args.skip.iter().any(|s| s == name))
@@ -325,7 +218,6 @@ fn instrument_impl(args: InstrumentArgs, mut input_fn: ItemFn) -> TokenStream2 {
             .collect()
     };
 
-    // Generate the span creation code
     let span_creation = if captured_fields.is_empty() {
         quote! {
             let __line_span = ::line_util_log::span!(#level, #span_name);
@@ -339,7 +231,6 @@ fn instrument_impl(args: InstrumentArgs, mut input_fn: ItemFn) -> TokenStream2 {
                     CaptureMode::Display => quote! { :% },
                 };
                 if let Some(expr) = &arg.value_expr {
-                    // Explicit `key [mode] = expr`
                     let CaptureSource::Arg(key) = &arg.source else {
                         unreachable!("parser rejects self/self.field with = expr")
                     };
@@ -361,7 +252,6 @@ fn instrument_impl(args: InstrumentArgs, mut input_fn: ItemFn) -> TokenStream2 {
         }
     };
 
-    // Wrap the function body
     let original_body = &input_fn.block;
     let new_body: syn::Block = syn::parse_quote! {
         {

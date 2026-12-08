@@ -1,10 +1,3 @@
-// Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
-
-//! `signalfd(2)`/`signalfd4(2)`: a file descriptor that delivers pending signals matching a
-//! registered mask as `struct signalfd_siginfo` records read from it, instead of (or alongside)
-//! the normal handler-based delivery path.
-
 use core::sync::atomic::AtomicU32;
 
 use line::{
@@ -35,10 +28,6 @@ impl<Platform: ShimPlatform> FdEnabledSubsystem for SignalfdSubsystem<Platform> 
 }
 impl<Platform: ShimPlatform> FdEnabledSubsystemEntry for SignalfdFile<Platform> {}
 
-/// The real kernel ABI struct returned by reading a signalfd (`include/uapi/linux/signalfd.h`),
-/// always exactly 128 bytes regardless of architecture. Populated from line's `Siginfo`:
-/// `ssi_signo`/`ssi_errno`/`ssi_code`, `ssi_addr` for a fault signal, `ssi_pid`/`ssi_uid` for
-/// every other one, and `ssi_status` for `SIGCHLD`; the remaining fields are zero.
 #[repr(C)]
 #[derive(Clone, Copy, IntoBytes, Immutable)]
 struct SignalfdSiginfo {
@@ -74,16 +63,9 @@ impl SignalfdSiginfo {
         reason = "ssi_pid and ssi_uid are the two named fields of one signalfd_siginfo"
     )]
     fn from_siginfo(info: &Siginfo) -> Self {
-        // `SiginfoData::new_addr` is the only populated-field constructor any signal-raising path
-        // in this codebase uses (see e.g. `syscalls/signal/mod.rs`'s SIGSEGV/SIGBUS delivery);
-        // every other signal's `data` is zeroed. Reading the address back out the same way
-        // `new_addr` wrote it in (first `size_of::<usize>()` bytes of the pad, native-endian) is
-        // therefore always correct, never garbage from an unrelated field layout.
         let pad = info.data.pad;
         let mut addr_bytes = [0u8; size_of::<usize>()];
         addr_bytes.copy_from_slice(&pad.as_bytes()[..size_of::<usize>()]);
-        // The same bytes are `si_addr` for a fault signal and `si_pid`/`si_uid` (then, for
-        // `SIGCHLD`, `si_status`) for every other one.
         let is_fault = matches!(
             line_common_linux::signal::Signal::try_from(info.signo),
             Ok(line_common_linux::signal::Signal::SIGSEGV
@@ -97,7 +79,6 @@ impl SignalfdSiginfo {
         } else {
             0
         };
-        // `ssi_pid`/`ssi_uid` are the two named fields of one `signalfd_siginfo`; keep both names.
         #[allow(clippy::similar_names)]
         let (ssi_pid, ssi_uid) = if is_fault {
             (0, 0)
@@ -140,18 +121,7 @@ impl SignalfdSiginfo {
 
 pub(crate) struct SignalfdFile<Platform: RawSyncPrimitivesProvider + TimeProvider> {
     mask: Mutex<Platform, SigSet>,
-    /// The owning process's `SignalState::shared_pending` (see that field's doc comment) -- the
-    /// same `Arc` a `sys_kill` targeting this process, or this process's own signal-raising paths,
-    /// push into. Real Linux ties a signalfd to the calling *thread*'s pending signals (both
-    /// thread-directed and process-directed), but line's thread-local `PendingSignals` is a
-    /// bare `RefCell` with no `Arc` to share across the fd's lifetime independent of any one
-    /// `Task` -- only the process-wide queue is capturable this way. This is an accepted, narrow
-    /// gap: a signal sent to this specific *thread* only (e.g. via `tgkill`) while blocked in the
-    /// signal mask won't be observed here, but every real-world signalfd consumer relevant to this
-    /// shim's current goals (weston/D-Bus/glib watching SIGCHLD/SIGTERM/SIGINT) raises signals
-    /// through the process-wide path this does observe.
     shared_pending: alloc::sync::Arc<Mutex<Platform, PendingSignals>>,
-    /// File status flags (see [`OFlags::STATUS_FLAGS_MASK`])
     status: AtomicU32,
     pollee: Pollee<Platform>,
 }
@@ -188,13 +158,6 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> SignalfdFile<Platform> 
         Ok(shared.remove(signal))
     }
 
-    /// Note: nothing currently calls [`line::event::polling::Pollee::notify_observers`] on this
-    /// fd's `pollee` from the signal-push path (`PendingSignals::push`'s callers), so a *blocking*
-    /// `read()` (no `SFD_NONBLOCK`) that finds nothing pending yet will not wake up the instant a
-    /// matching signal actually arrives -- only `O_NONBLOCK` mode (the overwhelmingly common
-    /// real-world usage: glib/D-Bus/most event loops always create a signalfd with `SFD_NONBLOCK`
-    /// and integrate it into their own poll loop, checked via `check_io_events` above, which IS
-    /// fully accurate) is unaffected by this gap.
     pub(crate) fn read(
         &self,
         cx: &WaitContext<'_, Platform>,

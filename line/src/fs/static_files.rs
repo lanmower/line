@@ -1,11 +1,3 @@
-// Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
-
-//! A table-driven [`Backend`] for read-only files whose content is fixed for a guest's lifetime.
-//! Adding one is a `(path, bytes)` row; a `/` in a path derives its intermediate directories at
-//! construction, and the owned (not `&'static`) table also admits values fixed once per boot, while
-//! live-changing content belongs in [`super::procfs`]. See gm mutable mut-1789043521509.
-
 use alloc::borrow::ToOwned as _;
 use alloc::string::String;
 use alloc::vec;
@@ -25,17 +17,13 @@ use super::errors::{
 use super::inode_allocator::InodeAllocator;
 use super::{DirEntry, FileStatus, FileType, Mode, NodeInfo, OFlags, Timestamp, UserInfo};
 
-/// One served file: a path relative to the mount root (`/`-separated, no leading `/`), and the
-/// exact bytes a read of it returns.
 pub type StaticFile = (String, Vec<u8>);
 
-/// Builds a [`StaticFile`] row from the literal form a table is most readable in.
 #[must_use]
 pub fn file(path: &str, content: &[u8]) -> StaticFile {
     (path.to_owned(), content.to_owned())
 }
 
-/// Splits a table path into `(parent directory, basename)`. The mount root's own path is `""`.
 fn split_parent(path: &str) -> (&str, &str) {
     match path.rfind('/') {
         Some(i) => (&path[..i], &path[i + 1..]),
@@ -43,17 +31,13 @@ fn split_parent(path: &str) -> (&str, &str) {
     }
 }
 
-/// A [`Backend`] serving a fixed table of constant files. See the module doc comment.
 pub struct StaticFiles<Platform>
 where
     Platform: RawSyncPrimitivesProvider + 'static,
 {
     _line: Line<Platform>,
     files: Vec<StaticFile>,
-    /// Inode per file, index-parallel to [`Self::files`].
     file_inodes: Vec<NodeInfo>,
-    /// Every directory in the tree, derived from the table. Index 0 is always the mount root,
-    /// whose path is `""`.
     dirs: Vec<(String, NodeInfo)>,
     _alloc: InodeAllocator,
 }
@@ -62,10 +46,6 @@ impl<Platform> StaticFiles<Platform>
 where
     Platform: RawSyncPrimitivesProvider + 'static,
 {
-    /// Construct a backend serving `files`.
-    ///
-    /// Intermediate directories are derived from the table's own paths, so a table row of
-    /// `"cpu0/cpu_capacity"` yields a listable `cpu0` directory without declaring it.
     #[must_use]
     pub fn new(line: &Line<Platform>, allocator: InodeAllocator, files: Vec<StaticFile>) -> Self {
         let mut dirs: Vec<(String, NodeInfo)> = vec![(String::new(), allocator.next())];
@@ -90,7 +70,6 @@ where
         }
     }
 
-    /// The index of the directory named `name` directly inside directory index `parent`.
     fn child_dir(&self, parent: usize, name: &str) -> Option<usize> {
         let parent_path = self.dirs[parent].0.as_str();
         self.dirs.iter().position(|(d, _)| {
@@ -99,7 +78,6 @@ where
         })
     }
 
-    /// The index of the file named `name` directly inside directory index `parent`.
     fn child_file(&self, parent: usize, name: &str) -> Option<usize> {
         let parent_path = self.dirs[parent].0.as_str();
         self.files.iter().position(|(path, _)| {
@@ -109,11 +87,9 @@ where
     }
 }
 
-/// Directory handle: an index into `StaticFiles::dirs`.
 #[derive(Debug, Clone, Copy)]
 pub struct StaticFilesDirHandle(usize);
 
-/// File handle: an index into `StaticFiles::files`.
 #[derive(Debug, Clone, Copy)]
 pub struct StaticFilesFileHandle(usize);
 
@@ -149,9 +125,6 @@ where
         for component in components {
             if let Some(child) = self.child_dir(current.0, component) {
                 walked.push(WalkedComponent {
-                    // Everything here is world-readable and world-traversable with no per-entry
-                    // variation, so there is nothing for the resolver to check that this backend
-                    // has not already decided.
                     permissions: PermissionCheck::ByBackend,
                 });
                 current = StaticFilesDirHandle(child);
@@ -203,8 +176,6 @@ where
                 permissions: PermissionCheck::ByBackend,
             });
         }
-        // `ComponentNotADirectory`, never `NoSuchFileOrDirectory`: the entry demonstrably exists,
-        // and `PathError` has no `IsADirectory`. See gm mutable mut-1789043718495.
         if self.child_dir(dir.0, name).is_some() {
             return Err(OpenError::PathError(PathError::ComponentNotADirectory));
         }

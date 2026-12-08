@@ -1,8 +1,3 @@
-// Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
-
-//! Possible errors from [`Network`]
-
 use core::net::SocketAddr;
 
 use super::local_ports::LocalPortAllocationError;
@@ -15,21 +10,15 @@ use super::Network;
 
 use thiserror::Error;
 
-/// Possible errors from [`Network::socket`]
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum SocketError {
     #[error("Unsupported protocol {0}")]
     UnsupportedProtocol(u8),
-    /// [`Network::socket_set`](crate::net::Network)'s fixed-capacity slot table
-    /// (`crate::net::MAX_SOCKETS`) is full. Unlike the `Vec`-backed table this replaced,
-    /// `smoltcp::iface::SocketSet::add` panics on a full fixed-capacity table, so this is
-    /// checked and returned as an ordinary error before ever calling `add`.
     #[error("Too many open sockets")]
     TooManySockets,
 }
 
-/// Possible errors from [`Network::close`]
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum CloseError {
@@ -39,7 +28,6 @@ pub enum CloseError {
     DataPending,
 }
 
-/// Possible errors from [`Network::connect`]
 #[non_exhaustive]
 #[derive(Error, Clone, Copy, Debug)]
 pub enum ConnectError {
@@ -59,7 +47,6 @@ pub enum ConnectError {
     TimedOut,
 }
 
-/// Possible errors from [`Network::get_local_addr`]
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum LocalAddrError {
@@ -67,7 +54,6 @@ pub enum LocalAddrError {
     InvalidFd,
 }
 
-/// Possible errors from [`Network::get_remote_addr`]
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum RemoteAddrError {
@@ -77,7 +63,6 @@ pub enum RemoteAddrError {
     NotConnected,
 }
 
-/// Possible errors from [`Network::bind`]
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum BindError {
@@ -91,7 +76,6 @@ pub enum BindError {
     AlreadyBound,
 }
 
-/// Possible errors from [`Network::shutdown`]
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum ShutdownError {
@@ -101,7 +85,6 @@ pub enum ShutdownError {
     NotConnected,
 }
 
-/// Possible errors from [`Network::listen`]
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum ListenError {
@@ -115,7 +98,6 @@ pub enum ListenError {
     NoAvailableFreeEphemeralPorts,
 }
 
-/// Possible errors from [`Network::accept`]
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum AcceptError {
@@ -127,7 +109,6 @@ pub enum AcceptError {
     NoConnectionsReady,
 }
 
-/// Possible errors from [`Network::send`]
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum SendError {
@@ -147,7 +128,6 @@ pub enum SendError {
     DestinationAddressRequired,
 }
 
-/// Possible errors from [`Network::receive`]
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum ReceiveError {
@@ -160,20 +140,15 @@ pub enum ReceiveError {
 }
 
 crate::utilities::macros::repr_enum! {
-    /// Asynchronous socket errors
     #[non_exhaustive]
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum SocketAsyncError: u32, from_u32 {
-        /// Connection was refused by the remote host (e.g., RST received during SYN).
         ConnectionRefused = 1,
-        /// An established connection was reset by the remote host.
         ConnectionReset = 2,
-        /// Connection timed out (e.g., SYN retransmission timeout expired without response).
         TimedOut = 3,
     }
 }
 
-/// Possible errors from [`Network::set_tcp_option`]
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum SetTcpOptionError {
@@ -182,7 +157,6 @@ pub enum SetTcpOptionError {
     #[error("Not a TCP socket")]
     NotTcpSocket,
 }
-/// Possible errors from [`Network::get_tcp_option`]
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum GetTcpOptionError {

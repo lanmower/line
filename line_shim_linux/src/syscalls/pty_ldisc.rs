@@ -1,14 +1,3 @@
-// Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
-
-//! The input half of the N_TTY line discipline, as a pure state machine.
-//!
-//! Bytes written to a pty master (what a terminal emulator sends for keystrokes) pass through this
-//! before reaching the slave: `ICRNL`/`INLCR`/`IGNCR` mapping, `ISIG` special characters
-//! (`^C`/`^\`/`^Z`), canonical-mode line editing (`VERASE`/`VKILL`/`VWERASE`/`VEOF`), and the
-//! `ECHO` family. Keeping it free of I/O lets it be tested exhaustively; the pty layer only
-//! executes the returned [`Action`]s.
-
 use alloc::vec::Vec;
 use line_common_linux::Termios;
 
@@ -40,23 +29,16 @@ pub(crate) const SIGINT: i32 = 2;
 pub(crate) const SIGQUIT: i32 = 3;
 pub(crate) const SIGTSTP: i32 = 20;
 
-/// A line is never allowed to grow past this (`N_TTY_BUF_SIZE`).
 const MAX_LINE: usize = 4095;
 
-/// What the pty layer must do in response to one input byte.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Action {
-    /// Bytes for the slave's read side.
     Deliver(Vec<u8>),
-    /// Bytes for the master's read side (echo). Already includes any `\r\n` expansion.
     Echo(Vec<u8>),
-    /// Raise this signal on the terminal's foreground process group.
     Signal(i32),
-    /// `VEOF` typed on an empty line: the slave's next `read` returns 0.
     Eof,
 }
 
-/// The default termios of a fresh Linux pty (`tty_std_termios` as adjusted by `pty_init`).
 pub(crate) fn default_termios() -> Termios {
     let mut cc = [0u8; 19];
     cc[VINTR] = 0x03;
@@ -64,22 +46,18 @@ pub(crate) fn default_termios() -> Termios {
     cc[VERASE] = 0x7f;
     cc[VKILL] = 0x15;
     cc[VEOF] = 0x04;
-    cc[6] = 1; // VMIN
-    cc[8] = 0x11; // VSTART
-    cc[9] = 0x13; // VSTOP
+    cc[6] = 1;
+    cc[8] = 0x11;
+    cc[9] = 0x13;
     cc[VSUSP] = 0x1a;
-    cc[12] = 0x12; // VREPRINT
-    cc[13] = 0x0f; // VDISCARD
+    cc[12] = 0x12;
+    cc[13] = 0x0f;
     cc[VWERASE] = 0x17;
     cc[VLNEXT] = 0x16;
     Termios {
-        // ICRNL | IXON | IUTF8
         c_iflag: 0o000400 | 0o002000 | 0o040000,
-        // OPOST | ONLCR
         c_oflag: 0o000001 | 0o000004,
-        // B38400 | CS8 | CREAD | HUPCL
         c_cflag: 0o000017 | 0o000060 | 0o000200 | 0o002000,
-        // ISIG | ICANON | ECHO | ECHOE | ECHOK | ECHOCTL | ECHOKE | IEXTEN
         c_lflag: ISIG | ICANON | ECHO | ECHOE | ECHOK | ECHOCTL | ECHOKE | IEXTEN,
         c_line: 0,
         c_cc: cc,
@@ -88,14 +66,10 @@ pub(crate) fn default_termios() -> Termios {
 
 #[derive(Default)]
 pub(crate) struct LineDiscipline {
-    /// The canonical-mode line under construction (not yet visible to the slave).
     line: Vec<u8>,
-    /// The next byte is taken literally (`VLNEXT`).
     literal_next: bool,
 }
 
-/// Echo one input character the way `ECHOCTL` does: control characters other than `\t`/`\n`
-/// become `^X`.
 fn echo_char(out: &mut Vec<u8>, b: u8, t: &Termios) {
     if t.c_lflag & ECHOCTL != 0 && (b < 0x20 || b == 0x7f) && b != b'\t' && b != b'\n' {
         out.push(b'^');
@@ -105,7 +79,6 @@ fn echo_char(out: &mut Vec<u8>, b: u8, t: &Termios) {
     }
 }
 
-/// Columns a byte occupied on screen when echoed.
 fn echo_width(b: u8, t: &Termios) -> usize {
     if t.c_lflag & ECHOCTL != 0 && (b < 0x20 || b == 0x7f) && b != b'\t' {
         2
@@ -119,7 +92,6 @@ impl LineDiscipline {
         Self::default()
     }
 
-    /// Feed one byte of terminal input through the discipline.
     pub(crate) fn input(&mut self, mut b: u8, t: &Termios) -> Vec<Action> {
         let mut actions = Vec::new();
         let lflag = t.c_lflag;
@@ -131,7 +103,6 @@ impl LineDiscipline {
             return actions;
         }
 
-        // Input mapping.
         if b == b'\r' {
             if t.c_iflag & IGNCR != 0 {
                 return actions;
@@ -143,7 +114,6 @@ impl LineDiscipline {
             b = b'\r';
         }
 
-        // Signal characters.
         if lflag & ISIG != 0 {
             let sig = if b == cc[VINTR] && b != 0 {
                 Some(SIGINT)

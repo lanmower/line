@@ -1,11 +1,7 @@
-// Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
-
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::NodeInfo;
 
-/// Allocator for `(device_id, inode)` pairs scoped to one backend instance.
 #[derive(Debug)]
 pub struct InodeAllocator {
     device_id: u64,
@@ -13,8 +9,6 @@ pub struct InodeAllocator {
 }
 
 impl InodeAllocator {
-    /// Construct an allocator for a specific `device_id`. The composer hands
-    /// out unique `device_id`s per mounted backend.
     #[must_use]
     pub fn for_device(device_id: u64) -> Self {
         Self {
@@ -23,17 +17,12 @@ impl InodeAllocator {
         }
     }
 
-    /// Standalone allocator using the back-compat sentinel `device_id`.
-    ///
-    /// This should (eventually) disappear once we have better device ID allocation setup.
     #[must_use]
     pub fn standalone() -> Self {
-        // `b"Stnd".hex()`
         const STANDALONE_DEVICE_ID: u64 = 0x53746e64;
         Self::for_device(STANDALONE_DEVICE_ID)
     }
 
-    /// Claims `count` consecutive inode numbers and returns the device id and the first of them.
     #[must_use]
     pub fn reserve(&self, count: u64) -> (usize, usize) {
         let first = self.counter.fetch_add(count, Ordering::Relaxed);
@@ -43,7 +32,6 @@ impl InodeAllocator {
         )
     }
 
-    /// Allocate a fresh `NodeInfo` for a new entry on this backend.
     #[must_use]
     pub fn next(&self) -> NodeInfo {
         let ino = self.counter.fetch_add(1, Ordering::Relaxed);

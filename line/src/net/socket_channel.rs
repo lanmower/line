@@ -1,49 +1,3 @@
-// Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
-
-//! Lock-free socket channels using ringbuf for decoupling user I/O from network processing.
-//!
-//! This module provides a channel-based design for socket data transfer that eliminates
-//! lock contention between user threads (performing read/write) and the network worker
-//! (processing packets via smoltcp).
-//!
-//! # Architecture
-//!
-//! ```text
-//!                    SocketChannel
-//! ┌──────────────────────────────────────────────────────────────┐
-//! │                                                              │
-//! │  ┌────────────────────────────────────────────────────────┐  │
-//! │  │                  RX Ring Buffer                        │  │
-//! │  │                   (lock-free)                          │  │
-//! │  └────────────────────────────────────────────────────────┘  │
-//! │        ▲                                       │             │
-//! │        │ push                                  │ pop         │
-//! │        │                                       ▼             │
-//! │  Network Worker                           User Thread        │
-//! │   (smoltcp)                               (read)             │
-//! │                                                              │
-//! │  ┌────────────────────────────────────────────────────────┐  │
-//! │  │                  TX Ring Buffer                        │  │
-//! │  │                   (lock-free)                          │  │
-//! │  └────────────────────────────────────────────────────────┘  │
-//! │        │                                       ▲             │
-//! │        │ pop                                   │ push        │
-//! │        ▼                                       │             │
-//! │  Network Worker                           User Thread        │
-//! │   (smoltcp)                               (write)            │
-//! │                                                              │
-//! │  ┌────────────────────────────────────────────────────────┐  │
-//! │  │   State flags (atomic: ready, closed, error, etc.)     │  │
-//! │  └────────────────────────────────────────────────────────┘  │
-//! └──────────────────────────────────────────────────────────────┘
-//! ```
-//!
-//! # Benefits
-//!
-//! - **No lock contention**: User read/write operations and network processing can proceed
-//!   concurrently without blocking each other.
-
 use alloc::boxed::Box;
 use core::{
     net::SocketAddr,
@@ -62,33 +16,24 @@ use crate::{
     platform::TimeProvider,
 };
 
-/// Generates common async socket error accessor methods for channel types
-/// that contain an `inner` field with a `socket_error: SocketAsyncErrorState`.
 macro_rules! impl_socket_async_error_accessors {
     () => {
-        /// Set the async socket error.
         pub(super) fn set_async_error(&self, error: super::errors::SocketAsyncError) {
             self.inner.socket_error.set(error);
         }
 
-        /// Clear the async socket error.
         #[allow(dead_code)]
         pub(super) fn clear_async_error(&self) {
             let _ = self.inner.socket_error.get(true);
         }
 
-        /// Read and optionally clear the async socket error.
         fn get_async_error(&self, clear: bool) -> Option<super::errors::SocketAsyncError> {
             self.inner.socket_error.get(clear)
         }
     };
 }
 
-/// Atomic storage for [`SocketAsyncError`]
-///
-/// [`SocketAsyncError`]: super::errors::SocketAsyncError
 struct SocketAsyncErrorState {
-    /// Socket error stored as raw u32; 0 means no error.
     value: AtomicU32,
 }
 
@@ -113,49 +58,31 @@ impl SocketAsyncErrorState {
     }
 }
 
-/// Socket state flags stored atomically
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub enum SocketState {
-    /// Socket is in initial state.
     Initial = 0,
-    /// Socket is connecting (TCP SYN sent)
     Connecting = 1,
-    /// Socket is connected and ready for data transfer
     Connected = 2,
-    /// Socket is listening for incoming connections
     Listening = 3,
-    /// Socket encountered an error
     Error = 4,
-    /// Socket is closed.
     Closed = 5,
 }
 
-/// Possible errors from [`NetworkProxy::try_read`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChannelReadError {
-    /// The local read side has been shut down.
     ReadShutdown,
-    /// The stream has not reached a connected state.
     NotConnected,
-    /// The stream is closed.
     ConnectionClosed,
 }
 
-/// Possible errors from [`NetworkProxy::try_write`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChannelWriteError {
-    /// The local write side has been shut down.
     WriteShutdown,
-    /// The stream has not reached a connected state.
     NotConnected,
-    /// The stream is closed.
     ConnectionClosed,
-    /// The destination address cannot be used.
     Unaddressable,
-    /// The transmit buffer is full.
     BufferFull,
-    /// A destination address is required but was not provided.
     DestinationAddressRequired,
 }
 
@@ -172,37 +99,23 @@ impl From<u32> for SocketState {
     }
 }
 
-/// A proxy for network socket operations that decouples user I/O from network processing.
-///
-/// This enum wraps different socket handle types (stream, datagram, raw) and provides
-/// a unified interface for the network layer to interact with sockets.
-/// The proxy enables lock-free communication between user threads and the network worker.
 pub enum NetworkProxy<Platform: RawSyncPrimitivesProvider + TimeProvider> {
-    /// Stream (TCP) socket proxy
     Stream(StreamSocketChannel<Platform>),
-    /// Datagram (UDP) socket proxy
     Datagram(DatagramSocketChannel<Platform>),
-    /// Raw socket proxy (not yet implemented)
     Raw,
 }
 
 impl<Platform: RawSyncPrimitivesProvider + TimeProvider> NetworkProxy<Platform> {
-    /// Set the socket state.
-    ///
-    /// For stream sockets, this sets the connection state.
-    /// For datagram sockets, setting state to `Connected` marks the socket as connected.
     pub fn set_state(&self, state: SocketState) {
         match self {
             NetworkProxy::Stream(channel) => channel.set_state(state),
             NetworkProxy::Datagram(channel) => {
-                // For datagram sockets, track connected state
                 channel.set_connected(state == SocketState::Connected);
             }
             NetworkProxy::Raw => {}
         }
     }
 
-    /// Set the async socket error.
     pub fn set_async_error(&self, error: super::errors::SocketAsyncError) {
         match self {
             NetworkProxy::Stream(channel) => channel.set_async_error(error),
@@ -211,7 +124,6 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> NetworkProxy<Platform> 
         }
     }
 
-    /// Read and optionally clear the async socket error.
     pub fn get_async_error(&self, clear: bool) -> Option<super::errors::SocketAsyncError> {
         match self {
             NetworkProxy::Stream(channel) => channel.get_async_error(clear),
@@ -220,10 +132,6 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> NetworkProxy<Platform> 
         }
     }
 
-    /// Attempt to read data from the socket into the provided buffer.
-    ///
-    /// Returns the number of bytes read, or an error if the operation would block
-    /// or the socket is in an invalid state.
     pub fn try_read(
         &self,
         buf: &mut [u8],
@@ -237,10 +145,6 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> NetworkProxy<Platform> 
         }
     }
 
-    /// Attempt to write data to the socket from the provided buffer.
-    ///
-    /// Returns the number of bytes written, or an error if the buffer is full
-    /// or the socket is in an invalid state.
     pub fn try_write(
         &self,
         buf: &[u8],
@@ -281,9 +185,6 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> IOPollable for NetworkP
 }
 
 impl<Platform: RawSyncPrimitivesProvider + TimeProvider> NetworkProxy<Platform> {
-    /// Manually set the readable state.
-    ///
-    /// This is used for server sockets to indicate that a connection is ready to accept.
     pub(super) fn set_readable(&self, readable: bool) {
         match self {
             NetworkProxy::Stream(channel) => channel.set_readable(readable),
@@ -292,8 +193,6 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> NetworkProxy<Platform> 
         }
     }
 
-    /// Bytes received and not yet read (`FIONREAD`): the queued stream bytes, or the size of the
-    /// next datagram.
     #[must_use]
     pub fn pending_rx_bytes(&self) -> usize {
         match self {
@@ -309,7 +208,6 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> NetworkProxy<Platform> 
         }
     }
 
-    /// Check if there is data pending in the TX buffer to be sent.
     pub(super) fn has_pending_tx(&self) -> bool {
         match self {
             NetworkProxy::Stream(channel) => channel.has_pending_tx(),
@@ -319,59 +217,32 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> NetworkProxy<Platform> 
     }
 }
 
-/// A channel for stream (TCP) socket communication.
-///
-/// This channel provides lock-free data transfer between user threads and the network
-/// worker. User threads write to the TX buffer and read from the RX buffer, while
-/// the network worker drains TX to smoltcp and fills RX from smoltcp.
 pub struct StreamSocketChannel<Platform: RawSyncPrimitivesProvider + TimeProvider> {
     inner: StreamChannelInner<Platform>,
 }
 
-/// Internal state for a stream socket channel.
 struct StreamChannelInner<Platform: RawSyncPrimitivesProvider + TimeProvider> {
-    /// RX producer (network worker writes here)
     rx_prod: Mutex<Platform, HeapProd<u8>>,
-    /// RX consumer (user reads from here)
     rx_cons: Mutex<Platform, HeapCons<u8>>,
-    /// TX producer (user writes here)
     tx_prod: Mutex<Platform, HeapProd<u8>>,
-    /// TX consumer (network worker reads from here)
     tx_cons: Mutex<Platform, HeapCons<u8>>,
 
-    /// Current socket state
     state: AtomicU32,
-    /// Whether the read side is shut down (SHUT_RD)
     read_shutdown: AtomicBool,
-    /// Whether the write side is shut down (SHUT_WR)
     write_shutdown: AtomicBool,
-    /// Whether the peer sent its FIN: once the RX buffer is drained a read reports end-of-file,
-    /// while writes stay possible (half-close).
     peer_closed: AtomicBool,
-    /// Bytes available in RX buffer (for quick poll checks)
     rx_available: AtomicUsize,
-    /// Space available in TX buffer (for quick poll checks)
     tx_available: AtomicUsize,
 
-    /// Set once this socket's smoltcp socket gained a second referent in ANOTHER process of the
-    /// fork family. RX is then only drained into this proxy on demand (see
-    /// [`super::Network::drain_socket_channel_buffers`]), so a reader must pull for itself.
     shared_across_fork: AtomicBool,
-    /// Whether the smoltcp socket still holds bytes this process has not pulled into its own RX
-    /// buffer. Only ever set for a socket shared across the fork family, whose RX the tick leaves
-    /// in smoltcp so the process that reads it is the one that fetches it; this is how a
-    /// `poll`/`epoll`/`select` waiter learns the bytes are there without consuming them.
     smoltcp_rx_pending: AtomicBool,
 
-    /// Socket error.
     socket_error: SocketAsyncErrorState,
 
-    /// Event notification
     pollee: Pollee<Platform>,
 }
 
 impl<Platform: RawSyncPrimitivesProvider + TimeProvider> StreamChannelInner<Platform> {
-    /// Create a new stream channel with the specified RX and TX buffer capacities.
     fn new(rx_capacity: usize, tx_capacity: usize) -> Self {
         let rx_rb: HeapRb<u8> = HeapRb::new(rx_capacity);
         let (rx_prod, rx_cons) = rx_rb.split();
@@ -401,12 +272,10 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> StreamChannelInner<Plat
         }
     }
 
-    /// Get the current socket state.
     fn state(&self) -> SocketState {
         SocketState::from(self.state.load(Ordering::Acquire))
     }
 
-    /// Set the socket state.
     fn set_state(&self, state: SocketState) {
         self.state.store(state as u32, Ordering::Release);
     }
@@ -419,30 +288,15 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> Default for StreamSocke
 }
 
 impl<Platform: RawSyncPrimitivesProvider + TimeProvider> StreamSocketChannel<Platform> {
-    /// Create a new stream socket channel with default buffer sizes.
-    ///
-    /// The channel is created with default buffer sizes [`super::SOCKET_BUFFER_SIZE`] for both
-    /// RX and TX buffers.
     pub fn new() -> Self {
         Self::new_with_capacity(super::SOCKET_BUFFER_SIZE, super::SOCKET_BUFFER_SIZE)
     }
 
-    /// Create a new stream socket channel with specified buffer capacities.
-    ///
-    /// # Arguments
-    ///
-    /// * `rx_capacity` - Size of the receive buffer in bytes
-    /// * `tx_capacity` - Size of the transmit buffer in bytes
     pub fn new_with_capacity(rx_capacity: usize, tx_capacity: usize) -> Self {
         let inner = StreamChannelInner::new(rx_capacity, tx_capacity);
         StreamSocketChannel { inner }
     }
 
-    /// Read data from the socket into the provided buffer.
-    ///
-    /// This reads from the RX ring buffer without blocking.
-    /// Returns the number of bytes read, or an error if the socket is closed
-    /// or not connected.
     pub fn try_read(
         &self,
         buf: &mut [u8],
@@ -455,7 +309,6 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> StreamSocketChannel<Pla
 
         let mut rx_cons = self.inner.rx_cons.lock();
         if flags.contains(super::ReceiveFlags::PEEK) {
-            // `MSG_PEEK`: copy without consuming (and without touching the available count).
             let (a, b) = rx_cons.as_slices();
             let n1 = a.len().min(buf.len());
             buf[..n1].copy_from_slice(&a[..n1]);
@@ -482,17 +335,14 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> StreamSocketChannel<Pla
         };
 
         if let Some(source_addr) = source_addr {
-            // TCP is connection-oriented, so no need to provide a source address
             *source_addr = None;
         }
 
-        // Update available count
         self.inner.rx_available.fetch_sub(n, Ordering::Release);
 
         if n > 0 {
             return Ok(n);
         }
-        // Everything the peer sent has been delivered and it has closed its side: end-of-file.
         if self.inner.peer_closed.load(Ordering::Acquire) {
             return Err(ChannelReadError::ReadShutdown);
         }
@@ -503,13 +353,6 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> StreamSocketChannel<Pla
         }
     }
 
-    /// Write data to the socket from the provided buffer.
-    ///
-    /// This writes to the TX ring buffer without blocking. The data will be
-    /// drained by the network worker and sent via smoltcp.
-    ///
-    /// Returns the number of bytes written, or an error if the socket is closed,
-    /// not connected, or the buffer is full.
     pub fn try_write(&self, buf: &[u8]) -> Result<usize, ChannelWriteError> {
         if self.inner.write_shutdown.load(Ordering::Acquire) {
             return Err(ChannelWriteError::WriteShutdown);
@@ -527,7 +370,6 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> StreamSocketChannel<Pla
         let n = tx_prod.push_slice(buf);
 
         if n > 0 {
-            // Update available count
             self.inner.tx_available.fetch_sub(n, Ordering::Release);
             Ok(n)
         } else {
@@ -535,34 +377,26 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> StreamSocketChannel<Pla
         }
     }
 
-    /// Check if the socket is writable (has buffer space).
     pub fn is_writable(&self) -> bool {
         self.inner.tx_available.load(Ordering::Acquire) > 0
     }
 
-    /// Whether this socket's smoltcp socket is also referenced by another process of the fork
-    /// family, in which case a reader has to pull its RX for itself.
     pub fn is_shared_across_fork(&self) -> bool {
         self.inner.shared_across_fork.load(Ordering::Acquire)
     }
 
-    /// Record that this socket's smoltcp socket is also referenced by another process of the fork
-    /// family.
     pub fn mark_shared_across_fork(&self) {
         self.inner.shared_across_fork.store(true, Ordering::Release);
     }
 
-    /// Shutdown the read side of the socket.
     pub fn shutdown_read(&self) {
         self.inner.read_shutdown.store(true, Ordering::Release);
     }
 
-    /// Shutdown the write side of the socket.
     pub fn shutdown_write(&self) {
         self.inner.write_shutdown.store(true, Ordering::Release);
     }
 
-    /// Whether the write side has been shut down (the FIN is owed once the TX buffer is empty).
     pub(super) fn is_write_shutdown(&self) -> bool {
         self.inner.write_shutdown.load(Ordering::Acquire)
     }
@@ -594,12 +428,6 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> IOPollable
 }
 
 impl<Platform: RawSyncPrimitivesProvider + TimeProvider> StreamSocketChannel<Platform> {
-    /// Push received data from the network into the RX buffer using zero-copy access.
-    ///
-    /// The closure receives mutable slices directly into the ring buffer.
-    /// Returns the total number of bytes written.
-    ///
-    /// The closure should return how many bytes it wrote to each slice.
     pub(super) fn push_rx_data_with<F>(&self, mut f: F) -> usize
     where
         F: FnMut(&mut [u8]) -> usize,
@@ -607,11 +435,6 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> StreamSocketChannel<Pla
         let mut rx_prod = self.inner.rx_prod.lock();
         let (first, second) = (*rx_prod).vacant_slices_mut();
 
-        // SAFETY: We're treating maybe_uninit<u8> slices as &mut [u8].
-        // This is safe because:
-        // 1. u8 has no drop implementation or invalid bit patterns
-        // 2. The closure will write to the slices before we advance the write index
-        // 3. We only advance by the number of bytes actually written
         let first: &mut [u8] = unsafe {
             core::slice::from_raw_parts_mut(first.as_mut_ptr().cast::<u8>(), first.len())
         };
@@ -621,13 +444,11 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> StreamSocketChannel<Pla
 
         let mut total = 0;
 
-        // Fill first slice
         if !first.is_empty() {
             let written = f(first);
             total += written;
         }
 
-        // Fill second slice if we have filled all of the first
         if total == first.len() && !second.is_empty() {
             let written = f(second);
             total += written;
@@ -642,10 +463,6 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> StreamSocketChannel<Pla
         total
     }
 
-    /// Pop data from the TX buffer to send over the network.
-    ///
-    /// Called by the network worker when smoltcp is ready to send.
-    /// Returns the number of bytes popped into `buf`.
     #[cfg(test)]
     pub(super) fn pop_tx_data(&self, buf: &mut [u8]) -> usize {
         let mut tx_cons = self.inner.tx_cons.lock();
@@ -659,13 +476,6 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> StreamSocketChannel<Pla
         n
     }
 
-    /// Pop data from the TX buffer using zero-copy access.
-    ///
-    /// The closure receives slices of data directly from the ring buffer.
-    /// Returns the total number of bytes consumed.
-    ///
-    /// The closure should return how many bytes it consumed from each slice.
-    /// This allows partial consumption (e.g., if smoltcp's send buffer is full).
     pub(super) fn pop_tx_data_with<F>(&self, mut f: F) -> usize
     where
         F: FnMut(&[u8]) -> usize,
@@ -675,13 +485,11 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> StreamSocketChannel<Pla
 
         let mut total = 0;
 
-        // Process first slice
         if !first.is_empty() {
             let consumed = f(first);
             total += consumed;
         }
 
-        // Process second slice if we have consumed all of the first
         if total == first.len() && !second.is_empty() {
             let consumed = f(second);
             total += consumed;
@@ -696,19 +504,12 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> StreamSocketChannel<Pla
         total
     }
 
-    /// Check if the socket has data available for reading (or an end-of-file to report).
-    ///
-    /// A socket shared across the fork family also reports readable while its bytes still sit in
-    /// smoltcp waiting for this process to pull them ([`Self::set_smoltcp_rx_pending`]), or a
-    /// `poll`/`epoll` waiter on it would never be told to run the read that fetches them.
     pub(super) fn is_readable(&self) -> bool {
         self.inner.rx_available.load(Ordering::Acquire) > 0
             || self.inner.peer_closed.load(Ordering::Acquire)
             || self.inner.smoltcp_rx_pending.load(Ordering::Acquire)
     }
 
-    /// Record whether the smoltcp socket still holds bytes this process has not pulled, waking
-    /// any waiter when bytes appeared.
     pub(super) fn set_smoltcp_rx_pending(&self, pending: bool) {
         if self
             .inner
@@ -721,17 +522,12 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> StreamSocketChannel<Pla
         }
     }
 
-    /// Record that the peer closed its side of the connection (its FIN arrived and all data it
-    /// sent has already been pushed into the RX buffer). Wakes readers so they observe the EOF.
     pub(super) fn mark_peer_closed(&self) {
         if !self.inner.peer_closed.swap(true, Ordering::AcqRel) {
             self.inner.pollee.notify_observers(Events::IN | Events::HUP);
         }
     }
 
-    /// Manually set the readable state.
-    ///
-    /// This is used for server sockets to indicate that a connection is ready to accept.
     pub(super) fn set_readable(&self, readable: bool) {
         if readable {
             self.inner.rx_available.store(1, Ordering::Release);
@@ -740,27 +536,17 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> StreamSocketChannel<Pla
         }
     }
 
-    /// Check if there is data in the TX buffer waiting to be sent.
     pub(super) fn has_pending_tx(&self) -> bool {
         let tx_cons = self.inner.tx_cons.lock();
         !tx_cons.is_empty()
     }
 
-    /// Get the available space in the RX buffer.
-    ///
-    /// This indicates how many bytes can be pushed before the buffer is full.
     #[cfg(test)]
     pub(super) fn rx_space(&self) -> usize {
         let rx_prod = self.inner.rx_prod.lock();
         rx_prod.vacant_len()
     }
 
-    /// Set the socket state and notify observers of state changes.
-    ///
-    /// State transitions trigger appropriate event notifications:
-    /// - `Connected` -> `Events::OUT` (socket is now writable)
-    /// - `Closed` -> `Events::HUP` (hang up)
-    /// - `Error` -> `Events::ERR` (error condition)
     pub(super) fn set_state(&self, state: SocketState) {
         let old_state = self.inner.state();
         if old_state == state {
@@ -768,7 +554,6 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> StreamSocketChannel<Pla
         }
         self.inner.set_state(state);
 
-        // Notify user of state changes
         match state {
             SocketState::Connected => {
                 self.inner.pollee.notify_observers(Events::OUT);
@@ -783,12 +568,10 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> StreamSocketChannel<Pla
         }
     }
 
-    /// Get the current socket state.
     pub(super) fn state(&self) -> SocketState {
         self.inner.state()
     }
 
-    /// Notify observers of an I/O event.
     pub(super) fn notify_io_event(&self, events: Events) {
         self.inner.pollee.notify_observers(events);
     }
@@ -796,79 +579,40 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> StreamSocketChannel<Pla
     impl_socket_async_error_accessors!();
 }
 
-/// A datagram message for UDP-like sockets.
-///
-/// Each datagram carries its payload and an optional address:
-/// - For received datagrams: the source address
-/// - For sent datagrams: the destination address (or `None` if using a connected socket)
 #[derive(Clone, Debug)]
 pub struct DatagramMessage {
-    /// The data payload
     pub data: Box<[u8]>,
-    /// Source address (for RX) or destination address (for TX)
     pub addr: Option<core::net::SocketAddr>,
 }
 
-/// A channel for datagram (UDP) socket communication.
-///
-/// Unlike [`StreamSocketChannel`], this channel operates on discrete messages
-/// rather than a byte stream. Each datagram is queued independently and includes
-/// its associated address.
-///
-/// # Capacity
-///
-/// The channel has a fixed queue size for datagrams.
 pub struct DatagramSocketChannel<Platform: RawSyncPrimitivesProvider + TimeProvider> {
     inner: DatagramChannelInner<Platform>,
 }
 
-/// Internal state for a datagram socket channel.
-/// TODO: seperate `data` and `addr` into two ring buffers to avoid memory allocation?
 struct DatagramChannelInner<Platform: RawSyncPrimitivesProvider + TimeProvider> {
-    /// RX producer (network worker writes here)
     rx_prod: Mutex<Platform, HeapProd<DatagramMessage>>,
-    /// RX consumer (user reads from here)
     rx_cons: Mutex<Platform, HeapCons<DatagramMessage>>,
-    /// TX producer (user writes here)
     tx_prod: Mutex<Platform, HeapProd<DatagramMessage>>,
-    /// TX consumer (network worker reads from here)
     tx_cons: Mutex<Platform, HeapCons<DatagramMessage>>,
 
-    /// Messages available in RX
     rx_count: AtomicUsize,
-    /// Space available in TX
     tx_space: AtomicUsize,
 
-    /// Set once this socket's smoltcp socket gained a second referent in ANOTHER process of the
-    /// fork family. RX is then drained into this proxy only by this process's own read (see
-    /// [`super::Network::drain_socket_channel_buffers`]), so a reader must pull for itself.
     shared_across_fork: AtomicBool,
-    /// Whether the smoltcp socket still holds datagrams this process has not pulled into its own
-    /// RX queue. Only ever set for a socket shared across the fork family, whose RX the tick
-    /// leaves in smoltcp so the process that reads it is the one that fetches it; this is how a
-    /// `poll`/`epoll`/`select` waiter learns the datagrams are there without consuming them.
     smoltcp_rx_pending: AtomicBool,
 
-    /// Local port the socket is bound to (0 if unbound).
-    /// This is set atomically when auto-binding during sendto.
     local_port: AtomicU16,
 
-    /// Whether the socket is connected to a remote endpoint.
-    /// For UDP, this indicates that a default destination has been set via connect().
     is_connected: AtomicBool,
 
-    /// Socket error.
     socket_error: SocketAsyncErrorState,
 
-    /// Event notification
     pollee: Pollee<Platform>,
 }
 
-/// Maximum number of datagrams in queue
 const DEFAULT_DATAGRAM_QUEUE_SIZE: usize = 64;
 
 impl<Platform: RawSyncPrimitivesProvider + TimeProvider> DatagramChannelInner<Platform> {
-    /// Create a new datagram channel with the specified queue size.
     fn new(queue_size: usize) -> Self {
         let rx_rb: HeapRb<DatagramMessage> = HeapRb::new(queue_size);
         let (rx_prod, rx_cons) = rx_rb.split();
@@ -907,28 +651,15 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> Default
 }
 
 impl<Platform: RawSyncPrimitivesProvider + TimeProvider> DatagramSocketChannel<Platform> {
-    /// Create a new datagram socket channel with default queue size.
-    ///
-    /// The channel is created with default queue size (64 messages).
     pub fn new() -> Self {
         Self::new_with_capacity(DEFAULT_DATAGRAM_QUEUE_SIZE)
     }
 
-    /// Create a new datagram socket channel with specified queue size.
-    ///
-    /// # Arguments
-    ///
-    /// * `queue_size` - Maximum number of datagrams that can be queued
     pub fn new_with_capacity(queue_size: usize) -> Self {
         let inner = DatagramChannelInner::new(queue_size);
         DatagramSocketChannel { inner }
     }
 
-    /// Receive a datagram from the socket.
-    ///
-    /// Copies the datagram payload into `buf` and optionally returns the source address.
-    /// If the datagram is larger than `buf`, behavior depends on `flags`.
-    /// Returns the original message size (which may exceed `buf.len()`).
     pub fn try_read(
         &self,
         buf: &mut [u8],
@@ -967,17 +698,12 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> DatagramSocketChannel<P
         }
     }
 
-    /// Send a datagram to the specified address.
-    ///
-    /// The datagram is queued for transmission by the network worker.
-    /// Returns the number of bytes queued (always `data.len()` on success).
     pub fn send_to(
         &self,
         data: &[u8],
         addr: Option<SocketAddr>,
     ) -> Result<usize, ChannelWriteError> {
         if addr.is_none() && !self.inner.is_connected.load(Ordering::Acquire) {
-            // No destination specified and socket is not connected
             return Err(ChannelWriteError::DestinationAddressRequired);
         }
 
@@ -997,18 +723,11 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> DatagramSocketChannel<P
         }
     }
 
-    /// Check if the socket is readable.
-    ///
-    /// A socket shared across the fork family also reports readable while its datagrams still sit
-    /// in smoltcp waiting for this process to pull them (`Self::set_smoltcp_rx_pending`), or a
-    /// `poll`/`epoll` waiter on it would never be told to run the read that fetches them.
     pub fn is_readable(&self) -> bool {
         self.inner.rx_count.load(Ordering::Acquire) > 0
             || self.inner.smoltcp_rx_pending.load(Ordering::Acquire)
     }
 
-    /// Record whether the smoltcp socket still holds datagrams this process has not pulled,
-    /// waking any waiter when one appeared.
     pub(super) fn set_smoltcp_rx_pending(&self, pending: bool) {
         if self
             .inner
@@ -1021,37 +740,22 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> DatagramSocketChannel<P
         }
     }
 
-    /// Check if the socket is writable.
     pub fn is_writable(&self) -> bool {
         self.inner.tx_space.load(Ordering::Acquire) > 0
     }
 
-    /// Get the local port the socket is bound to.
-    ///
-    /// Returns 0 if the socket is not yet bound.
     pub fn local_port(&self) -> u16 {
         self.inner.local_port.load(Ordering::Acquire)
     }
 
-    /// Whether this socket's smoltcp socket is also referenced by another process of the fork
-    /// family, in which case a reader has to pull its RX for itself.
     pub fn is_shared_across_fork(&self) -> bool {
         self.inner.shared_across_fork.load(Ordering::Acquire)
     }
 
-    /// Record that this socket's smoltcp socket is also referenced by another process of the fork
-    /// family.
     pub fn mark_shared_across_fork(&self) {
         self.inner.shared_across_fork.store(true, Ordering::Release);
     }
 
-    /// Set the local port the socket is bound to.
-    ///
-    /// This should be called when the socket is bound (either explicitly or via auto-binding).
-    /// Uses compare-and-swap to ensure only one thread can set the port.
-    ///
-    /// Returns `Ok(())` if the port was set successfully, or `Err(current_port)` if
-    /// a port was already set.
     pub fn set_local_port(&self, port: u16) -> Result<(), u16> {
         debug_assert!(port != 0, "Port 0 is not a valid bound port");
         match self
@@ -1088,15 +792,6 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> IOPollable
 }
 
 impl<Platform: RawSyncPrimitivesProvider + TimeProvider> DatagramSocketChannel<Platform> {
-    /// Try to receive a datagram using a closure that provides the data.
-    ///
-    /// The closure should return `Some((data, source_addr))` if a datagram was received,
-    /// or `None` if no datagram is available. The datagram is pushed to the RX queue
-    /// only if the queue has space.
-    ///
-    /// Returns:
-    /// - `Some(len)` if a datagram was received and pushed (len is data length)
-    /// - `None` if the closure returned `None` or the queue is full
     pub(super) fn try_recv_datagram_with<F>(&self, f: F) -> Option<usize>
     where
         F: FnOnce() -> Option<(Box<[u8]>, SocketAddr)>,
@@ -1125,16 +820,6 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> DatagramSocketChannel<P
         }
     }
 
-    /// Try to send the next datagram using a closure, consuming it only on success.
-    ///
-    /// The closure receives the data slice and optional destination address, and should
-    /// return `true` if the send succeeded (datagram will be consumed) or `false` if
-    /// the send failed (datagram remains in queue for retry).
-    ///
-    /// Returns:
-    /// - `Some(true)` if a datagram was sent and consumed
-    /// - `Some(false)` if a datagram was peeked but send failed (still in queue)
-    /// - `None` if the queue is empty
     pub(super) fn try_send_datagram_with<F>(&self, f: F) -> Option<bool>
     where
         F: FnOnce(&[u8], Option<SocketAddr>) -> bool,
@@ -1145,7 +830,6 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> DatagramSocketChannel<P
         let success = f(&msg.data, msg.addr);
 
         if success {
-            // Send succeeded, consume the datagram
             let consumed = tx_cons.try_pop();
             assert!(consumed.is_some());
             self.inner.tx_space.fetch_add(1, Ordering::Release);
@@ -1155,20 +839,17 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> DatagramSocketChannel<P
         Some(success)
     }
 
-    /// Check if the RX queue is full (cannot accept more datagrams).
     #[cfg(test)]
     pub(super) fn is_rx_full(&self) -> bool {
         let rx_prod = self.inner.rx_prod.lock();
         rx_prod.is_full()
     }
 
-    /// Check if there are datagrams waiting to be sent.
     pub(super) fn has_pending_tx(&self) -> bool {
         let tx_cons = self.inner.tx_cons.lock();
         !tx_cons.is_empty()
     }
 
-    /// Manually set the readable state.
     pub(super) fn set_readable(&self, readable: bool) {
         if readable {
             self.inner.rx_count.store(1, Ordering::Release);
@@ -1177,7 +858,6 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> DatagramSocketChannel<P
         }
     }
 
-    /// Set the connected state of the datagram socket.
     fn set_connected(&self, connected: bool) {
         self.inner.is_connected.store(connected, Ordering::Release);
     }
@@ -1192,21 +872,16 @@ mod tests {
 
     type TestPlatform = MockPlatform;
 
-    // ==================== StreamSocketChannel Tests ====================
-
     #[test]
     fn stream_channel_initial_state() {
         let channel: StreamSocketChannel<TestPlatform> = StreamSocketChannel::new();
 
         assert_eq!(channel.state(), SocketState::Initial);
 
-        // Should not be readable initially
         assert!(!channel.is_readable());
 
-        // Should be writable (buffer is empty)
         assert!(channel.is_writable());
 
-        // No pending TX data
         assert!(!channel.has_pending_tx());
     }
 
@@ -1215,7 +890,6 @@ mod tests {
         let channel: StreamSocketChannel<TestPlatform> = StreamSocketChannel::new();
         channel.set_state(SocketState::Connected);
 
-        // Push data from "network" side
         let data = b"Hello, World!";
         let pushed = channel.push_rx_data_with(|buf: &mut [u8]| {
             let to_copy = core::cmp::min(buf.len(), data.len());
@@ -1224,10 +898,8 @@ mod tests {
         });
         assert_eq!(pushed, data.len());
 
-        // Should now be readable
         assert!(channel.is_readable());
 
-        // Read from "user" side
         let mut buf = [0u8; 32];
         let read = channel
             .try_read(&mut buf, super::super::ReceiveFlags::empty(), None)
@@ -1235,7 +907,6 @@ mod tests {
         assert_eq!(read, data.len());
         assert_eq!(&buf[..read], data);
 
-        // Should no longer be readable
         assert!(!channel.is_readable());
     }
 
@@ -1244,21 +915,17 @@ mod tests {
         let channel: StreamSocketChannel<TestPlatform> = StreamSocketChannel::new();
         channel.set_state(SocketState::Connected);
 
-        // Write from "user" side
         let data = b"Hello, Network!";
         let written = channel.try_write(data).unwrap();
         assert_eq!(written, data.len());
 
-        // Should have pending TX
         assert!(channel.has_pending_tx());
 
-        // Pop from "network" side
         let mut buf = [0u8; 32];
         let popped = channel.pop_tx_data(&mut buf);
         assert_eq!(popped, data.len());
         assert_eq!(&buf[..popped], data);
 
-        // No more pending TX
         assert!(!channel.has_pending_tx());
     }
 
@@ -1266,12 +933,10 @@ mod tests {
     fn stream_channel_not_connected() {
         let channel: StreamSocketChannel<TestPlatform> = StreamSocketChannel::new();
 
-        // Try to read while not connected
         let mut buf = [0u8; 32];
         let result = channel.try_read(&mut buf, super::super::ReceiveFlags::empty(), None);
         assert!(matches!(result, Err(ChannelReadError::NotConnected)));
 
-        // Try to write while not connected
         let data = b"test";
         let result = channel.try_write(data);
         assert!(matches!(result, Err(ChannelWriteError::NotConnected)));
@@ -1282,7 +947,6 @@ mod tests {
         let channel: StreamSocketChannel<TestPlatform> = StreamSocketChannel::new();
         channel.set_state(SocketState::Connected);
 
-        // Push some data
         let data = b"data";
         channel.push_rx_data_with(|buf: &mut [u8]| {
             let to_copy = core::cmp::min(buf.len(), data.len());
@@ -1290,10 +954,8 @@ mod tests {
             to_copy
         });
 
-        // Shutdown read side
         channel.shutdown_read();
 
-        // Should fail to read
         let mut buf = [0u8; 32];
         let result = channel.try_read(&mut buf, super::super::ReceiveFlags::empty(), None);
         assert!(matches!(result, Err(ChannelReadError::ReadShutdown)));
@@ -1328,10 +990,8 @@ mod tests {
         let channel: StreamSocketChannel<TestPlatform> = StreamSocketChannel::new();
         channel.set_state(SocketState::Connected);
 
-        // Shutdown write side
         channel.shutdown_write();
 
-        // Should fail to write
         let result = channel.try_write(b"data");
         assert!(matches!(result, Err(ChannelWriteError::WriteShutdown)));
     }
@@ -1343,10 +1003,8 @@ mod tests {
             StreamSocketChannel::new_with_capacity(capacity, capacity);
         channel.set_state(SocketState::Connected);
 
-        // Initially all space is available
         assert_eq!(channel.rx_space(), capacity);
 
-        // Push some data
         let pushed = channel.push_rx_data_with(|buf: &mut [u8]| {
             let to_write = core::cmp::min(buf.len(), 100);
             buf[..to_write].fill(0);
@@ -1354,7 +1012,6 @@ mod tests {
         });
         assert_eq!(pushed, 100);
 
-        // Space should decrease
         assert_eq!(channel.rx_space(), capacity - 100);
     }
 
@@ -1363,7 +1020,6 @@ mod tests {
         let channel: StreamSocketChannel<TestPlatform> = StreamSocketChannel::new();
         channel.set_state(SocketState::Connected);
 
-        // Push 100 bytes
         let pushed = channel.push_rx_data_with(|buf: &mut [u8]| {
             let to_write = core::cmp::min(buf.len(), 100);
             buf[..to_write].fill(42);
@@ -1371,7 +1027,6 @@ mod tests {
         });
         assert_eq!(pushed, 100);
 
-        // Read only 50 bytes
         let mut buf = [0u8; 50];
         let read = channel
             .try_read(&mut buf, super::super::ReceiveFlags::empty(), None)
@@ -1379,10 +1034,8 @@ mod tests {
         assert_eq!(read, 50);
         assert!(buf.iter().all(|&b| b == 42));
 
-        // Should still be readable (50 bytes remaining)
         assert!(channel.is_readable());
 
-        // Read remaining
         let read = channel
             .try_read(&mut buf, super::super::ReceiveFlags::empty(), None)
             .unwrap();
@@ -1396,13 +1049,11 @@ mod tests {
         let events = channel.check_io_events();
         assert!(events.contains(Events::HUP));
 
-        // Connected with empty RX and available TX
         channel.set_state(SocketState::Connected);
         let events = channel.check_io_events();
-        assert!(!events.contains(Events::IN)); // No data to read
-        assert!(events.contains(Events::OUT)); // Can write
+        assert!(!events.contains(Events::IN));
+        assert!(events.contains(Events::OUT));
 
-        // Push data to RX
         let data = b"data";
         channel.push_rx_data_with(|buf: &mut [u8]| {
             let to_copy = core::cmp::min(buf.len(), data.len());
@@ -1410,11 +1061,9 @@ mod tests {
             to_copy
         });
         let events = channel.check_io_events();
-        assert!(events.contains(Events::IN)); // Data available
-        assert!(events.contains(Events::OUT)); // Can still write
+        assert!(events.contains(Events::IN));
+        assert!(events.contains(Events::OUT));
     }
-
-    // ==================== DatagramSocketChannel Tests ======================================
 
     const DUMMY_ADDR: core::net::SocketAddr = core::net::SocketAddr::V4(
         core::net::SocketAddrV4::new(core::net::Ipv4Addr::LOCALHOST, 1234),
@@ -1424,16 +1073,12 @@ mod tests {
     fn datagram_channel_initial_state() {
         let channel: DatagramSocketChannel<TestPlatform> = DatagramSocketChannel::new();
 
-        // Should not be readable initially
         assert!(!channel.is_readable());
 
-        // Should be writable (queue is empty)
         assert!(channel.is_writable());
 
-        // No pending TX
         assert!(!channel.has_pending_tx());
 
-        // RX not full
         assert!(!channel.is_rx_full());
     }
 
@@ -1441,7 +1086,6 @@ mod tests {
     fn datagram_channel_send_and_receive() {
         let channel: DatagramSocketChannel<TestPlatform> = DatagramSocketChannel::new();
 
-        // Send a datagram (user side)
         let addr = Some(core::net::SocketAddr::V4(core::net::SocketAddrV4::new(
             core::net::Ipv4Addr::new(10, 0, 0, 1),
             8080,
@@ -1450,22 +1094,19 @@ mod tests {
         assert!(result.is_ok());
         assert_eq!(result.unwrap(), 11);
 
-        // Should have pending TX
         assert!(channel.has_pending_tx());
 
-        // Pop from network side using try_send_datagram_with
         let mut received_data = None;
         let mut received_addr = None;
         let result = channel.try_send_datagram_with(|data, dest| {
             received_data = Some(data.to_vec());
             received_addr = Some(dest);
-            true // consume the datagram
+            true
         });
         assert_eq!(result, Some(true));
         assert_eq!(received_data.unwrap(), b"Hello, UDP!");
         assert_eq!(received_addr.unwrap(), addr);
 
-        // No more pending TX
         assert!(!channel.has_pending_tx());
     }
 
@@ -1473,7 +1114,6 @@ mod tests {
     fn datagram_channel_push_and_read() {
         let channel: DatagramSocketChannel<TestPlatform> = DatagramSocketChannel::new();
 
-        // Push a datagram (network side) using try_recv_datagram_with
         let addr = core::net::SocketAddr::V4(core::net::SocketAddrV4::new(
             core::net::Ipv4Addr::new(192, 168, 1, 1),
             1234,
@@ -1482,10 +1122,8 @@ mod tests {
             channel.try_recv_datagram_with(|| Some((Box::from(*b"Incoming packet"), addr)));
         assert_eq!(result, Some(15));
 
-        // Should be readable
         assert!(channel.is_readable());
 
-        // Read from user side
         let mut buf = [0u8; 64];
         let mut source = None;
         let read = channel
@@ -1504,7 +1142,6 @@ mod tests {
     fn datagram_channel_read_empty() {
         let channel: DatagramSocketChannel<TestPlatform> = DatagramSocketChannel::new();
 
-        // Try to read when empty
         let mut buf = [0u8; 64];
         let result = channel.try_read(&mut buf, super::super::ReceiveFlags::empty(), None);
         assert!(matches!(result, Ok(0)));
@@ -1516,13 +1153,11 @@ mod tests {
         let channel: DatagramSocketChannel<TestPlatform> =
             DatagramSocketChannel::new_with_capacity(queue_size);
 
-        // Fill the TX queue
         for i in 0..queue_size {
             let result = channel.send_to(&alloc::vec![0; i], Some(DUMMY_ADDR));
             assert!(result.is_ok());
         }
 
-        // Next send should fail
         let result = channel.send_to(&[99], Some(DUMMY_ADDR));
         assert!(matches!(result, Err(ChannelWriteError::BufferFull)));
     }
@@ -1531,7 +1166,6 @@ mod tests {
     fn datagram_channel_unconnected_send_without_address() {
         let channel: DatagramSocketChannel<TestPlatform> = DatagramSocketChannel::new();
 
-        // Sending without an address on an unconnected socket should fail
         let result = channel.send_to(&[1, 2, 3], None);
         assert!(matches!(
             result,
@@ -1545,17 +1179,14 @@ mod tests {
         let channel: DatagramSocketChannel<TestPlatform> =
             DatagramSocketChannel::new_with_capacity(queue_size);
 
-        // Fill the RX queue
         for i in 0..queue_size {
             let data: Box<[u8]> = alloc::vec![0; i].into_boxed_slice();
             let result = channel.try_recv_datagram_with(|| Some((data, DUMMY_ADDR)));
             assert!(result.is_some());
         }
 
-        // Queue should be full
         assert!(channel.is_rx_full());
 
-        // Next push should fail (returns None when full)
         let result = channel.try_recv_datagram_with(|| Some((Box::from([99u8]), DUMMY_ADDR)));
         assert!(result.is_none());
     }
@@ -1564,13 +1195,11 @@ mod tests {
     fn datagram_channel_truncation() {
         let channel: DatagramSocketChannel<TestPlatform> = DatagramSocketChannel::new();
 
-        // Push a large datagram
         let data: Box<[u8]> = alloc::vec![42u8; 100].into_boxed_slice();
         channel
             .try_recv_datagram_with(|| Some((data.clone(), DUMMY_ADDR)))
             .unwrap();
 
-        // Read with a small buffer (no TRUNC flag)
         let mut buf = [0u8; 10];
         let read = channel
             .try_read(&mut buf, super::super::ReceiveFlags::empty(), None)
@@ -1587,18 +1216,16 @@ mod tests {
             1234,
         ));
 
-        // Push a large datagram
         let data: Box<[u8]> = alloc::vec![42u8; 100].into_boxed_slice();
         channel
             .try_recv_datagram_with(|| Some((data.clone(), dummy_addr)))
             .unwrap();
 
-        // Read with TRUNC flag - should return actual packet size
         let mut buf = [0u8; 10];
         let read = channel
             .try_read(&mut buf, super::super::ReceiveFlags::TRUNC, None)
             .unwrap();
-        assert_eq!(read, 100); // Returns actual datagram size
+        assert_eq!(read, 100);
     }
 
     #[test]
@@ -1610,17 +1237,14 @@ mod tests {
             1234,
         ));
 
-        // Initially: no IN, has OUT
         let events = channel.check_io_events();
         assert!(!events.contains(Events::IN));
         assert!(events.contains(Events::OUT));
 
-        // Push a datagram using try_recv_datagram_with
         channel
             .try_recv_datagram_with(|| Some((Box::from(*b"test"), dummy_addr)))
             .unwrap();
 
-        // Now has IN
         let events = channel.check_io_events();
         assert!(events.contains(Events::IN));
         assert!(events.contains(Events::OUT));
@@ -1630,23 +1254,17 @@ mod tests {
     fn datagram_channel_try_send_failure() {
         let channel: DatagramSocketChannel<TestPlatform> = DatagramSocketChannel::new();
 
-        // Send a datagram (user side)
         let addr = Some(core::net::SocketAddr::V4(core::net::SocketAddrV4::new(
             core::net::Ipv4Addr::new(10, 0, 0, 1),
             8080,
         )));
         channel.send_to(b"Hello!", addr).unwrap();
 
-        // Try to send but fail (return false)
-        let result = channel.try_send_datagram_with(|_data, _dest| {
-            false // simulate send failure
-        });
+        let result = channel.try_send_datagram_with(|_data, _dest| false);
         assert_eq!(result, Some(false));
 
-        // Datagram should still be in queue
         assert!(channel.has_pending_tx());
 
-        // Try again and succeed
         let result = channel.try_send_datagram_with(|data, dest| {
             assert_eq!(data, b"Hello!");
             assert_eq!(dest, addr);
@@ -1654,7 +1272,6 @@ mod tests {
         });
         assert_eq!(result, Some(true));
 
-        // No more pending TX
         assert!(!channel.has_pending_tx());
     }
 
@@ -1662,11 +1279,9 @@ mod tests {
     fn datagram_channel_try_recv_none() {
         let channel: DatagramSocketChannel<TestPlatform> = DatagramSocketChannel::new();
 
-        // Closure returns None - nothing should be pushed
         let result = channel.try_recv_datagram_with(|| None);
         assert!(result.is_none());
 
-        // Should still not be readable
         assert!(!channel.is_readable());
     }
 }

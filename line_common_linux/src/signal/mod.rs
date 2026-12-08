@@ -1,8 +1,3 @@
-// Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
-
-//! Linux signal handling definitions.
-
 #[cfg(target_arch = "aarch64")]
 pub mod aarch64;
 #[cfg(target_arch = "x86_64")]
@@ -19,7 +14,6 @@ use zerocopy::{FromBytes, IntoBytes};
 
 use crate::errno::Errno;
 
-/// A Linux signal number guaranteed to be in the range 1..=64.
 #[repr(transparent)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct Signal(i32);
@@ -60,17 +54,14 @@ impl Signal {
     pub const SIGSYS: Self = Self(31);
     pub const SIGUNUSED: Self = Self::SIGSYS;
 
-    /// Get the signal number as an `i32`, the natural representation.
     pub const fn as_i32(&self) -> i32 {
         self.0
     }
 
-    /// Returns true if this is a real-time signal.
     pub const fn is_rt_signal(&self) -> bool {
         self.0 >= SIGRTMIN
     }
 
-    /// Get the documented default disposition of this signal.
     pub fn default_disposition(&self) -> SignalDisposition {
         match *self {
             Signal::SIGABRT
@@ -105,26 +96,14 @@ impl TryFrom<i32> for Signal {
     }
 }
 
-/// The default disposition of a signal.
 pub enum SignalDisposition {
-    /// Terminate the process.
     Terminate,
-    /// Ignore the signal.
     Ignore,
-    /// Dump core and terminate the process.
     Core,
-    /// Stop the process.
     Stop,
-    /// Continue the process if it is stopped.
     Continue,
 }
 
-// Not converted to `bitvec` (or another general bitset crate): this is `#[repr(transparent)]` over
-// a single `u64` with `FromBytes`/`IntoBytes` for direct zerocopy transmutation onto the real Linux
-// `sigset_t` wire layout, its methods are all `const fn` (used in signal-delivery hot paths), and
-// `as_u64`/`from_u64` are a deliberate raw-bits escape hatch for wire encoding. `bitvec` targets
-// growable/runtime-sized bit-vectors, not a fixed 64-bit ABI-transparent const-fn type, so it does
-// not fit better than the current hand-rolled bit ops here.
 #[derive(Clone, Copy, FromBytes, IntoBytes)]
 #[repr(transparent)]
 pub struct SigSet(u64);
@@ -157,8 +136,6 @@ impl SigSet {
         (self.0 & (1 << (signum.as_i32() - 1))) != 0
     }
 
-    /// Returns the lowest-numbered signal that is set in this set, or `None` if
-    /// the set is empty.
     pub fn lowest_set(&self) -> Option<Signal> {
         if self.0 == 0 {
             None
@@ -168,15 +145,12 @@ impl SigSet {
         }
     }
 
-    /// Removes and returns the lowest-numbered signal in the set, or `None`
-    /// if empty.
     pub fn pop_lowest(&mut self) -> Option<Signal> {
         if self.0 == 0 {
             return None;
         }
         let bit = self.0.trailing_zeros();
         self.0 &= !(1u64 << bit);
-        // bit is 0–63
         Some(Signal((bit + 1).cast_signed()))
     }
 
@@ -198,7 +172,6 @@ impl IntoIterator for SigSet {
     }
 }
 
-/// An iterator over the signals in a [`SigSet`], yielded in ascending order.
 pub struct SigSetIter(SigSet);
 
 impl Iterator for SigSetIter {
@@ -233,7 +206,6 @@ impl core::ops::Not for SigSet {
     }
 }
 
-/// Signal action flags for `rt_sigaction` syscall.
 #[derive(Copy, Clone, FromBytes, IntoBytes)]
 #[repr(transparent)]
 pub struct SaFlags(u32);
@@ -248,12 +220,10 @@ bitflags::bitflags! {
         const RESTART   = 0x10000000;
         const NODEFER   = 0x40000000;
         const RESETHAND = 0x80000000;
-        /// <https://docs.rs/bitflags/*/bitflags/#externally-defined-flags>
         const _ = !0;
     }
 }
 
-/// Linux's `sigaction` struct used by the `rt_sigaction` syscall.
 #[repr(C)]
 #[derive(Copy, Clone, FromBytes, IntoBytes)]
 pub struct SigAction {
@@ -261,7 +231,7 @@ pub struct SigAction {
     pub flags: SaFlags,
     #[cfg(target_pointer_width = "64")]
     #[doc(hidden)]
-    pub __pad: u32, // NOTE: Maybe `SaFlags` and `SigSet` need to be `usize`-backed too?
+    pub __pad: u32,
     pub restorer: usize,
     pub mask: SigSet,
 }
@@ -288,20 +258,15 @@ pub struct SigAltStack {
     pub size: usize,
 }
 
-/// Signal stack flags.
 #[derive(Debug, Clone, Copy, FromBytes, IntoBytes)]
 #[repr(transparent)]
 pub struct SsFlags(u32);
 
 bitflags::bitflags! {
     impl SsFlags: u32 {
-        /// Stack on signal stack
         const ONSTACK = 1;
-        /// Stack disabled
         const DISABLE = 2;
-        /// Automatically disarm the stack
         const AUTODISARM = 0x8000_0000;
-        /// <https://docs.rs/bitflags/*/bitflags/#externally-defined-flags>
         const _ = !0;
     }
 }
@@ -330,25 +295,22 @@ pub const SI_ASYNCNL: i32 = -60;
 #[derive(Clone, FromBytes, IntoBytes)]
 pub struct Ucontext {
     pub flags: usize,
-    pub link: usize, // *mut Ucontext,
+    pub link: usize,
     pub stack: SigAltStack,
     pub mcontext: Sigcontext,
     pub sigmask: SigSet,
 }
 
-/// On aarch64, the `uc_sigmask` field comes before `uc_mcontext`.
 #[cfg(target_arch = "aarch64")]
 #[repr(C)]
 #[derive(Clone, FromBytes, IntoBytes)]
 #[allow(clippy::pub_underscore_fields)]
 pub struct Ucontext {
     pub flags: usize,
-    pub link: usize, // *mut Ucontext,
+    pub link: usize,
     pub stack: SigAltStack,
     pub sigmask: SigSet,
-    /// Padding: glibc uses a 1024-bit sigset_t (128 bytes), kernel uses 64-bit (8 bytes).
     pub __unused: [u8; 1024 / 8 - core::mem::size_of::<SigSet>()],
-    /// Alignment padding: mcontext (Sigcontext) requires 16-byte alignment.
     pub __align_pad: [u8; 8],
     pub mcontext: Sigcontext,
 }
@@ -372,8 +334,6 @@ pub struct SiginfoData {
 }
 
 impl SiginfoData {
-    /// The `SIGCHLD` arm of `_sifields`: `si_pid`, `si_uid`, `si_status` (the raw exit code for
-    /// `CLD_EXITED`, the signal number for `CLD_KILLED`).
     pub fn new_child(pid: i32, uid: u32, status: i32) -> Self {
         let mut pad = [0u32; 28];
         pad[0] = pid.cast_unsigned();
@@ -382,13 +342,11 @@ impl SiginfoData {
         Self { pad }
     }
 
-    /// `si_pid` and `si_uid`, which every non-fault siginfo layout places first.
     pub fn sender(&self) -> (i32, u32) {
         let pad = self.pad;
         (pad[0].cast_signed(), pad[1])
     }
 
-    /// `si_status` of the `SIGCHLD` layout.
     pub fn child_status(&self) -> i32 {
         let pad = self.pad;
         pad[2].cast_signed()
@@ -400,8 +358,6 @@ impl SiginfoData {
         Self { pad }
     }
 
-    /// The `SIGSYS` arm of `_sifields`: `si_call_addr`, `si_syscall`, `si_arch` -- the three fields
-    /// a seccomp `SECCOMP_RET_TRAP` handler reads (`SYS_SECCOMP`).
     pub fn new_sigsys(call_addr: usize, syscall: i32, arch: u32) -> Self {
         let mut pad = [0u32; 28];
         let bytes = pad.as_mut_bytes();

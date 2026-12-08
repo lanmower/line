@@ -1,8 +1,3 @@
-// Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
-
-//! Standard input/output streams.
-
 #[cfg(test)]
 mod tests {
     use core::ffi::CStr;
@@ -16,12 +11,10 @@ mod tests {
     fn test_stdio() {
         let task = init_platform(None);
 
-        // Check that the stdio streams are in the file table
         let stdin_stat = task.sys_fstat(0).unwrap();
         let stdout_stat = task.sys_fstat(1).unwrap();
         let stderr_stat = task.sys_fstat(2).unwrap();
 
-        // Check that the stdio stat are consistent
         let stdin = task
             .sys_open("/dev/stdin", OFlags::RDONLY, Mode::empty())
             .unwrap();
@@ -44,7 +37,6 @@ mod tests {
             task.sys_fstat(i32::try_from(stderr).unwrap()).unwrap()
         );
 
-        // test sys_stat is working with symbolic links
         assert_eq!(task.sys_stat("/proc/self/fd/0").unwrap(), stdin_stat);
         assert_eq!(task.sys_stat("/proc/self/fd/1").unwrap(), stdout_stat);
         assert_eq!(task.sys_stat("/proc/self/fd/2").unwrap(), stderr_stat);
@@ -80,8 +72,6 @@ mod tests {
         .expect("Failed to convert to i32");
         let stdin3_flags = task.sys_fcntl(stdin3, FcntlArg::GETFL).unwrap();
 
-        // duplicated fd shares the same status flags while the newly-opened file does not
-        // (even though they point to the same file)
         let new_flags = flags | OFlags::NONBLOCK.bits();
         task.sys_fcntl(
             stdin2,
@@ -90,13 +80,11 @@ mod tests {
         .expect("Failed to set flags");
         assert_eq!(new_flags, task.sys_fcntl(stdin2, FcntlArg::GETFL).unwrap());
         assert_eq!(new_flags, task.sys_fcntl(stdin, FcntlArg::GETFL).unwrap());
-        // not affected by the `SETFL` above
         assert_eq!(
             stdin3_flags,
             task.sys_fcntl(stdin3, FcntlArg::GETFL).unwrap()
         );
 
-        // duplicated fd does not share the same close-on-exec flag
         task.sys_fcntl(stdin, FcntlArg::SETFD(FileDescriptorFlags::FD_CLOEXEC))
             .expect("Failed to set close-on-exec flag");
         assert_eq!(

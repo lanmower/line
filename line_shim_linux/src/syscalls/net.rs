@@ -1,8 +1,3 @@
-// Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
-
-//! Socket-related syscalls, e.g., socket, bind, listen, etc.
-
 use core::{
     mem::{offset_of, size_of},
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
@@ -36,25 +31,12 @@ use crate::syscalls::unix::{AnyDupFd, AnyDupFds, CSockUnixAddr, UnixSocket, Unix
 use crate::{GlobalStateHandle, ShimFS, ShimPlatform, Task};
 use crate::{UserPtr, UserPtrMut, syscalls::signal};
 
-/// Linux's hard cap on the number of iovecs per `*msg`-style call, and on the
-/// number of entries per `sendmmsg`. See `UIO_MAXIOV` in `<uapi/linux/uio.h>`.
 const UIO_MAXIOV: usize = 1024;
 
-/// `SOL_SOCKET` (verified against the real kernel `include/uapi/asm-generic/socket.h`).
 const SOL_SOCKET: i32 = 1;
-/// `SCM_RIGHTS`: "access rights (array of int)" (verified against the real kernel
-/// `include/linux/socket.h`).
 const SCM_RIGHTS: i32 = 0x01;
-/// `SCM_CREDENTIALS`: `struct ucred` (pid, uid, gid).
 const SCM_CREDENTIALS: i32 = 0x02;
 
-/// Linux's `struct cmsghdr` (verified against the real kernel `include/linux/socket.h`):
-/// `{ size_t cmsg_len; int cmsg_level; int cmsg_type; }`, 16 bytes on a 64-bit target with no
-/// padding (`size_t`+`int`+`int` = 8+4+4, already 8-aligned) -- the variable-length payload
-/// follows immediately, itself padded up to the next 8-byte boundary before the next `cmsghdr`
-/// (`CMSG_ALIGN`, POSIX 1003.1g table 5-14).
-// Field names deliberately match the real kernel struct's own names verbatim (readability of the
-// C-ABI correspondence outweighs the shared-prefix lint here).
 #[allow(clippy::struct_field_names)]
 #[derive(Clone, Copy, FromBytes, IntoBytes, Immutable)]
 #[repr(C)]
@@ -85,16 +67,6 @@ macro_rules! convert_flags {
 pub(crate) type SocketFd<Platform> = line::net::SocketFd<Platform>;
 
 impl<Platform: ShimPlatform, FS: ShimFS> super::file::FilesState<Platform, FS> {
-    /// Helper to dispatch socket operations based on socket type (INET vs Unix).
-    ///
-    /// This method handles the common pattern of:
-    /// 1. Looking up the file descriptor
-    /// 2. Matching on descriptor type
-    /// 3. Dropping the file table lock before potentially-blocking operations
-    /// 4. Dispatching to the appropriate handler
-    ///
-    /// For `LineRawFd` sockets, the `inet_op` closure is called with the socket fd.
-    /// For Unix sockets, the `unix_op` closure is called with a cloned Arc to the socket.
     pub(super) fn with_socket<R>(
         &self,
         global: &GlobalStateHandle<Platform, FS>,
@@ -105,11 +77,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> super::file::FilesState<Platform, FS> {
         self.with_socket_netlink(global, sockfd, inet_op, unix_op, |_| Err(Errno::EOPNOTSUPP))
     }
 
-    /// Same dispatch as [`Self::with_socket`], with an additional `netlink_op` arm for the
-    /// handful of syscalls (`bind`, `getsockname`, `sendmsg`/`recvmsg`) that meaningfully apply
-    /// to a `NETLINK_KOBJECT_UEVENT` socket -- see `netlink.rs`'s module doc comment for why this
-    /// minimal, no-real-delivery implementation is faithful in this shim's static-device-set
-    /// environment.
     fn with_socket_netlink<R>(
         &self,
         global: &GlobalStateHandle<Platform, FS>,
@@ -160,8 +127,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> super::file::FilesState<Platform, FS> {
         handle.with_entry(|entry| netlink_op(entry))
     }
 
-    /// Whether the unix socket at `raw_fd` can be carried into a cross-process fork child (see
-    /// `UnixSocket::fork_carry_check`); `None` when `raw_fd` is not a unix socket.
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     pub(crate) fn raw_fd_unix_carry_check(
         &self,
@@ -179,8 +144,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> super::file::FilesState<Platform, FS> {
         .ok()
     }
 
-    /// Describes the unix socket at `raw_fd` for a cross-process fork child, promoting a
-    /// connection onto a shared slot (see `UnixSocket::fork_carry`).
     pub(crate) fn raw_fd_unix_carry(
         &self,
         global: &GlobalStateHandle<Platform, FS>,
@@ -206,19 +169,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> super::file::FilesState<Platform, FS> {
         .map_err(|_| "not a unix socket")?
     }
 
-    /// Describes the INET socket at `raw_fd` for a cross-process fork child (see
-    /// `Network::fork_carry_spec`). `None` when `raw_fd` is not an INET socket at all, or is one
-    /// whose state cannot be named across a process boundary -- in which case the caller DROPS the
-    /// fd in the child rather than refusing the fork, because a fork pushed onto the thread-based
-    /// relocating fallback faults the child before it runs one instruction, while a missing fd is
-    /// an `EBADF` the guest can see and recover from.
-    ///
-    /// The spec is `<v6>|<nonblock>|<net spec>`: the two flags are shim-level descriptor metadata
-    /// (they decide what `getsockname` reports and whether `recv` returns `EAGAIN`), so they ride
-    /// along with the network-side description rather than living inside it. `Task::
-    /// raw_fd_inet_carry` prefixes `<cloexec>`, and `install_inet_at_fd` parses the result in
-    /// EXACTLY that order -- `<net spec>` is last because it is the only field whose width varies,
-    /// and a fixed-arity prefix read off the front is what the other carry specs do too.
     pub(crate) fn raw_fd_inet_carry(
         &self,
         global: &GlobalStateHandle<Platform, FS>,
@@ -253,10 +203,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> super::file::FilesState<Platform, FS> {
     }
 }
 
-/// Linux's `struct sockaddr_nl` (verified against the real kernel
-/// `include/uapi/linux/netlink.h`): `{ sa_family_t nl_family; unsigned short nl_pad; __u32
-/// nl_pid; __u32 nl_groups; }`, 12 bytes total on every architecture (no alignment padding: all
-/// fields are 2- or 4-byte and already naturally aligned at these offsets).
 #[derive(Clone, Copy, FromBytes, IntoBytes, Immutable)]
 #[repr(C)]
 struct CSockNetlinkAddr {
@@ -275,8 +221,6 @@ struct CSockInetAddr {
     __pad: u64,
 }
 
-/// `struct sockaddr_in6`. Only the fields dual-stack mapping needs are named; `sin6_flowinfo` and
-/// `sin6_scope_id` are carried so the layout and size match what a guest writes.
 #[repr(C)]
 #[derive(Clone, Copy, FromBytes, IntoBytes, Immutable)]
 struct CSockInet6Addr {
@@ -304,8 +248,6 @@ impl From<SocketAddrV4> for CSockInetAddr {
     }
 }
 
-/// Socket address structure for different address families.
-/// Currently only supports IPv4 (AF_INET).
 #[non_exhaustive]
 #[derive(Clone, PartialEq, Debug)]
 pub(crate) enum SocketAddress {
@@ -336,39 +278,22 @@ impl SocketAddress {
     }
 }
 
-// Each flag is an independent setsockopt/getsockopt bit the guest sets on its own.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Default, Clone)]
 pub(super) struct SocketOptions {
     pub(super) reuse_address: bool,
     pub(super) keep_alive: bool,
     pub(super) broadcast: bool,
-    /// Receiving timeout, None (default value) means no timeout
     pub(super) recv_timeout: Option<core::time::Duration>,
-    /// Sending timeout, None (default value) means no timeout
     pub(super) send_timeout: Option<core::time::Duration>,
-    /// Linger timeout, None (default value) means closing in the background.
-    /// If it is `Some`, a close or shutdown will not return
-    /// until all queued messages for the socket have been
-    /// successfully sent or the timeout has been reached.
     pub(super) linger_timeout: Option<core::time::Duration>,
-    /// Created with `AF_INET6`. The socket runs on the IPv4 machinery, but addresses reported
-    /// back to the guest (`getsockname`, `accept`, `recvfrom`, ...) must be `sockaddr_in6`, as
-    /// glibc's `getaddrinfo` asserts.
     pub(super) is_v6: bool,
-    /// `IPV6_V6ONLY`, as last set by the guest.
     pub(super) v6_only: bool,
-    /// `SO_PASSCRED` (unix sockets): deliver `SCM_CREDENTIALS` with received data.
     pub(super) passcred: bool,
-    /// `SO_RCVLOWAT`: minimum bytes a blocking receive waits for before it returns. Linux's
-    /// default is 1, which is what `0` here means (the struct is `Default`), so reads of this
-    /// field go through [`Self::recv_lowat`]. `MSG_WAITALL` overrides it: `sock_rcvlowat()` is
-    /// `waitall ? len : min(rcvlowat, len)`.
     pub(super) recv_lowat: u32,
 }
 
 impl SocketOptions {
-    /// The effective `SO_RCVLOWAT`, never below Linux's own default of 1.
     pub(super) fn recv_lowat(&self) -> usize {
         usize::try_from(self.recv_lowat).unwrap_or(0).max(1)
     }
@@ -389,10 +314,6 @@ pub(super) enum SocketOptionValue {
     U32(u32),
 }
 
-/// Socket-related implementation. Currently these methods are on `GlobalState`
-/// so that they can access `net` and the line descriptor table. This might
-/// change if the nature of the line descriptor table changes, or if network
-/// namespaces are implemented.
 impl<Platform: ShimPlatform, FS: ShimFS> GlobalStateHandle<Platform, FS> {
     pub(crate) fn initialize_socket(
         &self,
@@ -410,14 +331,11 @@ impl<Platform: ShimPlatform, FS: ShimFS> GlobalStateHandle<Platform, FS> {
             let old = dt.set_fd_metadata(fd, line_common_linux::FileDescriptorFlags::FD_CLOEXEC);
             assert!(old.is_none());
         }
-        // Entry-scoped, not fd-scoped: a socket's type belongs to the open socket, so every
-        // descriptor `dup()`ed or `fork()`ed from it must see it too.
         let old = dt.set_entry_metadata(fd, sock_type);
         assert!(old.is_none());
         let old = dt.set_entry_metadata(fd, SocketOFlags(status));
         assert!(old.is_none());
 
-        // Unknown socket types fall back to raw, exactly as `SockType::Raw` does.
         #[allow(clippy::match_same_arms)]
         let proxy = match sock_type {
             SockType::Stream => {
@@ -431,9 +349,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> GlobalStateHandle<Platform, FS> {
             SockType::Raw => NetworkProxy::Raw,
             _ => NetworkProxy::Raw,
         };
-        // Save the proxy in both the descriptor table and the network subsystem so that the shim layer
-        // can access it without holding the network lock and the network subsystem can access it without
-        // involving the descriptor table (for both performance and convenience).
         let proxy = Arc::new(proxy);
         let old = dt.set_entry_metadata(fd, SocketProxy(proxy.clone()));
         assert!(old.is_none());
@@ -445,15 +360,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> GlobalStateHandle<Platform, FS> {
         proxy
     }
 
-    /// A socket's stored options, or EBADF when this descriptor table holds no entry at that
-    /// number.
-    ///
-    /// A cross-process fork child is handed every fd NUMBER its parent held and only some of them
-    /// are carried -- a dropped one is documented to read EBADF there -- so an empty slot is an
-    /// ordinary thing for a guest to hold and touch. `.unwrap()` here panicked the child's host
-    /// process on its first socket call: `.wfgy/pubx2a.err` has 13 fork children, every one dead
-    /// on `called Result::unwrap() on an Err value: ClosedFd`, which then killed the run. An fd
-    /// that is not there is an errno, never a panic.
     fn with_socket_options<R>(
         &self,
         fd: &SocketFd<Platform>,
@@ -481,23 +387,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> GlobalStateHandle<Platform, FS> {
             })
     }
 
-    /// Common implementation for setsockopt for options that are stored in [`SocketOptions`]:
-    ///
-    /// This method handles the common logic of reading option values from user memory and
-    /// converting them to appropriate types, then delegates the actual storage to a callback.
-    /// It supports the following socket options:
-    /// - RCVTIMEO
-    /// - SNDTIMEO
-    /// - LINGER
-    /// - REUSEADDR
-    /// - KEEPALIVE
-    /// - BROADCAST
-    ///
-    /// # Parameters
-    /// - `optname`: The name of the socket option to set.
-    /// - `optval`: A pointer to the option value in user memory.
-    /// - `optlen`: The length of the option value.
-    /// - `set_option` - Callback invoked with the parsed option and value for storage.
     pub(super) fn setsockopt_common<F>(
         &self,
         optname: SocketOptionName,
@@ -552,53 +441,39 @@ impl<Platform: ShimPlatform, FS: ShimFS> GlobalStateHandle<Platform, FS> {
         optlen: usize,
     ) -> Result<(), Errno> {
         match self.setsockopt_common(optname, optval, optlen, |so, value| {
-            // Collect any TCP option that needs to be applied via Network after
-            // releasing the descriptor table write lock, to avoid a deadlock:
-            // `with_socket_options_mut` holds a write lock on descriptors, while
-            // `Network::set_tcp_option` acquires a read lock on the same RwLock.
             let mut deferred_tcp_option = None;
-            self.with_socket_options_mut(fd, |opt| {
-                match (so, value) {
-                    (SocketOption::RCVTIMEO, SocketOptionValue::Timeout(timeout)) => {
-                        opt.recv_timeout = timeout;
-                    }
-                    (SocketOption::SNDTIMEO, SocketOptionValue::Timeout(timeout)) => {
-                        opt.send_timeout = timeout;
-                    }
-                    (SocketOption::LINGER, SocketOptionValue::Timeout(timeout)) => {
-                        opt.linger_timeout = timeout;
-                    }
-                    (SocketOption::REUSEADDR, SocketOptionValue::U32(val)) => {
-                        opt.reuse_address = val != 0;
-                    }
-                    (SocketOption::BROADCAST, SocketOptionValue::U32(val)) => {
-                        // `opt.broadcast` is a pure software flag here (only ever read back via
-                        // `getsockopt`, see the `SocketOption::BROADCAST` arm below -- nothing
-                        // else in this shim consults it to gate/enforce broadcast sends), so this
-                        // assignment already fully implements both enabling and disabling; the
-                        // `val == 0` case used to unconditionally panic (`todo!("disable
-                        // SO_BROADCAST")`) despite there being nothing further to do.
-                        opt.broadcast = val != 0;
-                    }
-                    (SocketOption::KEEPALIVE, SocketOptionValue::U32(val)) => {
-                        let keep_alive = val != 0;
-                        deferred_tcp_option = Some(if keep_alive {
-                            // default time interval is 2 hours
-                            line::net::TcpOptionData::KEEPALIVE(Some(
-                                core::time::Duration::from_hours(2),
-                            ))
-                        } else {
-                            line::net::TcpOptionData::KEEPALIVE(None)
-                        });
-                        opt.keep_alive = keep_alive;
-                    }
-                    (SocketOption::RCVLOWAT, SocketOptionValue::U32(val)) => {
-                        opt.recv_lowat = val;
-                    }
-                    _ => unreachable!(),
+            self.with_socket_options_mut(fd, |opt| match (so, value) {
+                (SocketOption::RCVTIMEO, SocketOptionValue::Timeout(timeout)) => {
+                    opt.recv_timeout = timeout;
                 }
+                (SocketOption::SNDTIMEO, SocketOptionValue::Timeout(timeout)) => {
+                    opt.send_timeout = timeout;
+                }
+                (SocketOption::LINGER, SocketOptionValue::Timeout(timeout)) => {
+                    opt.linger_timeout = timeout;
+                }
+                (SocketOption::REUSEADDR, SocketOptionValue::U32(val)) => {
+                    opt.reuse_address = val != 0;
+                }
+                (SocketOption::BROADCAST, SocketOptionValue::U32(val)) => {
+                    opt.broadcast = val != 0;
+                }
+                (SocketOption::KEEPALIVE, SocketOptionValue::U32(val)) => {
+                    let keep_alive = val != 0;
+                    deferred_tcp_option = Some(if keep_alive {
+                        line::net::TcpOptionData::KEEPALIVE(Some(core::time::Duration::from_hours(
+                            2,
+                        )))
+                    } else {
+                        line::net::TcpOptionData::KEEPALIVE(None)
+                    });
+                    opt.keep_alive = keep_alive;
+                }
+                (SocketOption::RCVLOWAT, SocketOptionValue::U32(val)) => {
+                    opt.recv_lowat = val;
+                }
+                _ => unreachable!(),
             })?;
-            // Apply deferred TCP option after releasing the descriptor table write lock.
             if let Some(tcp_data) = deferred_tcp_option
                 && let Err(err) = self.net_lock().set_tcp_option(fd, tcp_data)
             {
@@ -606,39 +481,22 @@ impl<Platform: ShimPlatform, FS: ShimFS> GlobalStateHandle<Platform, FS> {
                     line::net::errors::SetTcpOptionError::InvalidFd => {
                         return Err(Errno::EBADF);
                     }
-                    line::net::errors::SetTcpOptionError::NotTcpSocket => {
-                        // `SO_KEEPALIVE` is a generic `SOL_SOCKET` option real Linux accepts on
-                        // any socket type -- it's simply a no-op for a non-connection-oriented
-                        // protocol like UDP, not an error. `opt.keep_alive` (read back by
-                        // `getsockopt`) was already updated above regardless of this deferred
-                        // TCP-specific step failing, so there's nothing further to do. Reachable
-                        // via e.g. `s=socket(AF_INET,SOCK_DGRAM); setsockopt(s,SOL_SOCKET,
-                        // SO_KEEPALIVE,&1,4)`, a real pattern in libraries that set a common
-                        // socket-option baseline before checking the actual protocol.
-                    }
+                    line::net::errors::SetTcpOptionError::NotTcpSocket => {}
                     other => return Err(other.into()),
                 }
             }
             Ok(())
         }) {
-            Err(Errno::ENOPROTOOPT) => {} // fallthrough to handle other options
+            Err(Errno::ENOPROTOOPT) => {}
             other => return other,
         }
 
         match optname {
             SocketOptionName::IP(ip) => match ip {
-                // IP_TOS is an advisory traffic-class hint. Accept it (we don't
-                // propagate the bit anywhere) instead of returning EOPNOTSUPP,
-                // which Node's Socket.setTypeOfService treats as fatal and
-                // cascades into tearing down the connection. Log at debug so the
-                // accepted-but-ignored option stays visible.
                 line_common_linux::IpOption::TOS => {
                     line_util_log::debug!("accepting and ignoring setsockopt(IP_TOS)");
                     return Ok(());
                 }
-                // Advisory or error-reporting knobs with no effect on this stack. No ICMP errors
-                // are ever queued for a datagram socket here, so an empty error queue is what
-                // enabling RECVERR would show anyway.
                 line_common_linux::IpOption::TTL
                 | line_common_linux::IpOption::PKTINFO
                 | line_common_linux::IpOption::MTU_DISCOVER
@@ -656,18 +514,12 @@ impl<Platform: ShimPlatform, FS: ShimFS> GlobalStateHandle<Platform, FS> {
                 | line_common_linux::Ipv6Option::RECVPKTINFO => return Ok(()),
             },
             SocketOptionName::Socket(so) => match so {
-                // handled by `setsockopt_common`
                 SocketOption::RCVTIMEO
                 | SocketOption::SNDTIMEO
                 | SocketOption::LINGER
                 | SocketOption::REUSEADDR
                 | SocketOption::BROADCAST
                 | SocketOption::KEEPALIVE => unreachable!(),
-                // SO_RCVBUF / SO_SNDBUF are advisory hints. Accept them and keep
-                // the fixed internal buffer size that getsockopt reports, instead
-                // of returning EOPNOTSUPP (which Node's TLS socket path treats as
-                // fatal). Log at debug so the accepted-but-ignored option stays
-                // visible.
                 SocketOption::RCVBUF | SocketOption::SNDBUF => {
                     line_util_log::debug!(
                         "accepting and ignoring setsockopt(SO_RCVBUF/SO_SNDBUF); using fixed buffer size"
@@ -677,15 +529,10 @@ impl<Platform: ShimPlatform, FS: ShimFS> GlobalStateHandle<Platform, FS> {
                 SocketOption::PRIORITY | SocketOption::REUSEPORT | SocketOption::PASSCRED => {
                     return Ok(());
                 }
-                // Socket does not support these options
                 SocketOption::TYPE | SocketOption::PEERCRED | SocketOption::ERROR => {
                     return Err(Errno::ENOPROTOOPT);
                 }
-                // `SO_DOMAIN`/`SO_PROTOCOL` are read-only on Linux (they report what `socket()`
-                // was called with); `setsockopt` on them falls through to `ENOPROTOOPT`.
                 SocketOption::DOMAIN | SocketOption::PROTOCOL => return Err(Errno::ENOPROTOOPT),
-                // Handled by `setsockopt_common`; the arm is here so a future change there cannot
-                // turn a plain `SO_RCVLOWAT` set into the `unreachable!()` above.
                 SocketOption::RCVLOWAT => {
                     let val: u32 = super::read_from_user::<_, Platform>(optval, optlen)?;
                     self.with_socket_options_mut(fd, |opt| opt.recv_lowat = val)?;
@@ -714,8 +561,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> GlobalStateHandle<Platform, FS> {
                     )?;
                 }
                 TcpOption::KEEPCNT | TcpOption::KEEPIDLE => {
-                    // smoltcp keeps a single keep-alive interval (TCP_KEEPINTVL); the idle time
-                    // and probe count are validated and otherwise not modelled.
                     let val: u32 = super::read_from_user::<_, Platform>(optval, size_of::<u32>())?;
                     if val == 0 || val > 32767 {
                         return Err(Errno::EINVAL);
@@ -726,14 +571,9 @@ impl<Platform: ShimPlatform, FS: ShimFS> GlobalStateHandle<Platform, FS> {
                 }
                 TcpOption::NODELAY | TcpOption::CORK => {
                     let val: u32 = super::read_from_user::<_, Platform>(optval, size_of::<u32>())?;
-                    // Some applications use Nagle's Algorithm (via the TCP_NODELAY option) for a similar effect.
-                    // However, TCP_CORK offers more fine-grained control, as it's designed for applications that
-                    // send variable-length chunks of data that don't necessarily fit nicely into a full TCP segment.
-                    // Because smoltcp does not support TCP_CORK, we emulate it by enabling/disabling Nagle's Algorithm.
                     let on = if let TcpOption::NODELAY = to {
                         val != 0
                     } else {
-                        // CORK is the opposite of NODELAY
                         val == 0
                     };
                     self.net_lock()
@@ -745,9 +585,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> GlobalStateHandle<Platform, FS> {
                     if !(1..=MAX_TCP_KEEPINTVL).contains(&val) {
                         return Err(Errno::EINVAL);
                     }
-                    // A `TCP_*` option on a non-TCP socket is an ordinary errno, never a panic:
-                    // `setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, ..)` on a UDP socket reaches
-                    // this with `NotTcpSocket`, which is Linux's `ENOPROTOOPT` (92).
                     self.net_lock().set_tcp_option(
                         fd,
                         line::net::TcpOptionData::KEEPALIVE(Some(core::time::Duration::from_secs(
@@ -760,24 +597,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> GlobalStateHandle<Platform, FS> {
         Ok(())
     }
 
-    /// Common implementation for getsockopt for options that are stored in [`SocketOptions`]:
-    ///
-    /// This method handles the common logic of retrieving option values via a callback and
-    /// writing them to user memory in the appropriate format. It supports the following socket
-    /// options:
-    /// - RCVTIMEO
-    /// - SNDTIMEO
-    /// - LINGER
-    /// - REUSEADDR
-    /// - KEEPALIVE
-    /// - BROADCAST
-    ///
-    /// # Parameters
-    ///
-    /// * `optname` - The socket option name to retrieve
-    /// * `optval` - Pointer to user memory where the option value will be written
-    /// * `len` - Maximum length to write in bytes
-    /// * `get_option` - Callback invoked to retrieve the current option value
     pub(super) fn getsockopt_common<F>(
         &self,
         optname: SocketOptionName,
@@ -821,8 +640,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> GlobalStateHandle<Platform, FS> {
         optval: UserPtrMut<u8>,
         len: u32,
     ) -> Result<usize, Errno> {
-        // Read the options once: this fd may not be one this descriptor table holds at all (a fork
-        // child's dropped fd), and that is EBADF for the whole call rather than a panic.
         let options = self.with_socket_options(fd, SocketOptions::clone)?;
         match self.getsockopt_common(optname, optval, len, |sopt| match sopt {
             SocketOption::RCVTIMEO => SocketOptionValue::Timeout(options.recv_timeout),
@@ -836,7 +653,7 @@ impl<Platform: ShimPlatform, FS: ShimFS> GlobalStateHandle<Platform, FS> {
             }
             _ => unreachable!(),
         }) {
-            Err(Errno::ENOPROTOOPT) => {} // fallthrough to handle other options
+            Err(Errno::ENOPROTOOPT) => {}
             other => return other,
         }
 
@@ -852,7 +669,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> GlobalStateHandle<Platform, FS> {
                 _ => return Err(Errno::ENOPROTOOPT),
             },
             SocketOptionName::Socket(sopt) => match sopt {
-                // handled by `getsockopt_common`
                 SocketOption::RCVTIMEO
                 | SocketOption::SNDTIMEO
                 | SocketOption::LINGER
@@ -863,7 +679,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> GlobalStateHandle<Platform, FS> {
                     unreachable!()
                 }
                 SocketOption::ERROR => {
-                    // SO_ERROR is self-clearing: atomically read and reset to 0.
                     let proxy = self.get_proxy(fd)?;
                     match proxy.get_async_error(true) {
                         Some(err) => {
@@ -874,9 +689,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> GlobalStateHandle<Platform, FS> {
                     }
                 }
                 SocketOption::TYPE => self.get_socket_type(fd)? as u32,
-                // `SO_DOMAIN`: the family `socket(2)` was called with. `is_v6` is recorded at
-                // creation and inherited by `accept`, and is already what `getsockname`/`accept`
-                // use to report a `sockaddr_in6`, so it is the one field that knows this.
                 SocketOption::DOMAIN => {
                     if options.is_v6 {
                         AddressFamily::INET6 as u32
@@ -884,16 +696,9 @@ impl<Platform: ShimPlatform, FS: ShimFS> GlobalStateHandle<Platform, FS> {
                         AddressFamily::INET as u32
                     }
                 }
-                // `SO_PROTOCOL`: `sys_socket` only ever builds an inet socket of two kinds
-                // (SOCK_STREAM -> TCP, SOCK_DGRAM -> UDP, everything else refused), so the
-                // socket's own type determines the protocol; this is not a guess about what the
-                // peer or the connection does.
                 SocketOption::PROTOCOL => match self.get_socket_type(fd)? {
                     SockType::Stream => IPProtocol::TCP as u32,
                     SockType::Datagram => IPProtocol::UDP as u32,
-                    // `SOCK_RAW` is refused at creation (`EPERM`, see `sys_socket`) and this
-                    // stack has no other inet protocol, so there is no protocol number to
-                    // report; 0 (`IPPROTO_IP`) is Linux's own "unset" value.
                     _ => 0,
                 },
                 SocketOption::RCVBUF | SocketOption::SNDBUF => {
@@ -902,57 +707,53 @@ impl<Platform: ShimPlatform, FS: ShimFS> GlobalStateHandle<Platform, FS> {
                 SocketOption::PEERCRED => return Err(Errno::ENOPROTOOPT),
                 SocketOption::PRIORITY | SocketOption::REUSEPORT | SocketOption::PASSCRED => 0,
             },
-            SocketOptionName::TCP(tcpopt) => {
-                match tcpopt {
-                    TcpOption::CONGESTION => {
-                        let TcpOptionData::CONGESTION(congestion) = self
-                            .net_lock()
-                            .get_tcp_option(fd, line::net::TcpOptionName::CONGESTION)?
-                        else {
-                            unreachable!()
-                        };
-                        // `_` must stay a fallback for future variants, so Cubic keeps its own arm for clarity.
-                        #[allow(clippy::match_same_arms)]
-                        let name = match congestion {
-                            line::net::CongestionControl::Reno => "reno",
-                            line::net::CongestionControl::Cubic => "cubic",
-                            line::net::CongestionControl::None => "none",
-                            _ => "cubic",
-                        };
-                        let len = name.len().min(len as usize);
-                        optval
-                            .write_slice_at_offset::<Platform>(0, &name.as_bytes()[..len])
-                            .ok_or(Errno::EFAULT)?;
-                        return Ok(len);
-                    }
-                    TcpOption::KEEPCNT | TcpOption::KEEPIDLE | TcpOption::INFO => {
-                        return Err(Errno::EOPNOTSUPP);
-                    }
-                    TcpOption::KEEPINTVL => {
-                        let TcpOptionData::KEEPALIVE(interval) = self
-                            .net_lock()
-                            .get_tcp_option(fd, line::net::TcpOptionName::KEEPALIVE)?
-                        else {
-                            unreachable!()
-                        };
-                        interval.map_or(0, |d| d.as_secs().try_into().unwrap())
-                    }
-                    TcpOption::NODELAY | TcpOption::CORK => {
-                        let TcpOptionData::NODELAY(nodelay) = self
-                            .net_lock()
-                            .get_tcp_option(fd, line::net::TcpOptionName::NODELAY)?
-                        else {
-                            unreachable!()
-                        };
-                        u32::from(if let TcpOption::NODELAY = tcpopt {
-                            nodelay
-                        } else {
-                            // CORK is the opposite of NODELAY
-                            !nodelay
-                        })
-                    }
+            SocketOptionName::TCP(tcpopt) => match tcpopt {
+                TcpOption::CONGESTION => {
+                    let TcpOptionData::CONGESTION(congestion) = self
+                        .net_lock()
+                        .get_tcp_option(fd, line::net::TcpOptionName::CONGESTION)?
+                    else {
+                        unreachable!()
+                    };
+                    #[allow(clippy::match_same_arms)]
+                    let name = match congestion {
+                        line::net::CongestionControl::Reno => "reno",
+                        line::net::CongestionControl::Cubic => "cubic",
+                        line::net::CongestionControl::None => "none",
+                        _ => "cubic",
+                    };
+                    let len = name.len().min(len as usize);
+                    optval
+                        .write_slice_at_offset::<Platform>(0, &name.as_bytes()[..len])
+                        .ok_or(Errno::EFAULT)?;
+                    return Ok(len);
                 }
-            }
+                TcpOption::KEEPCNT | TcpOption::KEEPIDLE | TcpOption::INFO => {
+                    return Err(Errno::EOPNOTSUPP);
+                }
+                TcpOption::KEEPINTVL => {
+                    let TcpOptionData::KEEPALIVE(interval) = self
+                        .net_lock()
+                        .get_tcp_option(fd, line::net::TcpOptionName::KEEPALIVE)?
+                    else {
+                        unreachable!()
+                    };
+                    interval.map_or(0, |d| d.as_secs().try_into().unwrap())
+                }
+                TcpOption::NODELAY | TcpOption::CORK => {
+                    let TcpOptionData::NODELAY(nodelay) = self
+                        .net_lock()
+                        .get_tcp_option(fd, line::net::TcpOptionName::NODELAY)?
+                    else {
+                        unreachable!()
+                    };
+                    u32::from(if let TcpOption::NODELAY = tcpopt {
+                        nodelay
+                    } else {
+                        !nodelay
+                    })
+                }
+            },
         };
         super::write_to_user::<_, Platform>(val, optval, len)
     }
@@ -974,10 +775,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> GlobalStateHandle<Platform, FS> {
         fd: &SocketFd<Platform>,
         mut peer: Option<&mut SocketAddr>,
     ) -> Result<SocketFd<Platform>, Errno> {
-        // Bounded polling instead of a bare observer wait: the socket's state is advanced by the
-        // fork family's owner process (`Network::internal_perform_platform_interaction`), whose
-        // notifications only reach observers living in ITS address space, so a wake for a socket
-        // this process waits on is otherwise lost.
         super::unix::wait_on_events_polling(
             cx,
             self.get_status(fd)?.contains(OFlags::NONBLOCK),
@@ -1040,10 +837,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> GlobalStateHandle<Platform, FS> {
             .map_err(Errno::from)
     }
 
-    /// Send data via socket channel (lock-free path).
-    ///
-    /// This uses the channel-based approach where the user writes to a TX ring buffer,
-    /// and the network worker later drains it.
     pub(crate) fn sendto(
         &self,
         cx: &WaitContext<'_, Platform>,
@@ -1054,15 +847,10 @@ impl<Platform: ShimPlatform, FS: ShimFS> GlobalStateHandle<Platform, FS> {
     ) -> Result<usize, Errno> {
         let proxy = self.get_proxy(fd)?;
 
-        // Auto-bind UDP sockets if not already bound (Linux behavior: sendto() on an unbound
-        // UDP socket implicitly binds it to an ephemeral port before sending).
-        // This is mostly lock-free: we only take the network lock if we need to allocate a port.
         if let NetworkProxy::Datagram(proxy) = proxy.as_ref()
             && proxy.local_port() == 0
         {
-            // UDP socket is unbound - bind to an ephemeral port
             let mut net = self.net_lock();
-            // Bind with port 0 to get an ephemeral port
             if let Err(err) = net.bind(
                 fd,
                 &SocketAddr::V4(core::net::SocketAddrV4::new(
@@ -1071,22 +859,15 @@ impl<Platform: ShimPlatform, FS: ShimFS> GlobalStateHandle<Platform, FS> {
                 )),
             ) {
                 match err {
-                    line::net::errors::BindError::AlreadyBound => {
-                        // Another thread bound it in the meantime - that's fine
-                    }
+                    line::net::errors::BindError::AlreadyBound => {}
                     line::net::errors::BindError::InvalidFd => return Err(Errno::EBADF),
                     _ => return Err(err.into()),
                 }
             }
-            // Get the assigned port
             let local_addr = net.get_local_addr(fd).map_err(Errno::from)?;
-            // If another thread already set a port, that's fine - we'll use theirs
             let _ = proxy.set_local_port(local_addr.port());
         }
 
-        // Convert `SendFlags` to `line::net::SendFlags`
-        // `DONTWAIT` is handled in this function and `NOSIGNAL` should be handled by caller,
-        // so we don't convert them.
         let new_flags = convert_flags!(
             flags,
             SendFlags,
@@ -1123,10 +904,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> GlobalStateHandle<Platform, FS> {
         .map_err(Errno::from)
     }
 
-    /// Receive data via socket channel (lock-free path).
-    ///
-    /// This uses the channel-based approach where the user reads from an RX ring buffer
-    /// that the network worker populates.
     pub(crate) fn receive(
         &self,
         cx: &WaitContext<'_, Platform>,
@@ -1149,7 +926,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> GlobalStateHandle<Platform, FS> {
             PEEK,
             WAITALL,
         );
-        // `MSG_TRUNC` behavior depends on the socket type
         if flags.contains(ReceiveFlags::TRUNC) {
             match self.get_socket_type(fd)? {
                 SockType::Datagram | SockType::Raw | SockType::SeqPacket => {
@@ -1163,9 +939,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> GlobalStateHandle<Platform, FS> {
         }
 
         let proxy = self.get_proxy(fd)?;
-        // A socket another process of the fork family also refers to only gets its RX delivered to
-        // a process that is actually waiting on it (see `Network::drain_socket_channel_buffers`),
-        // so a read here has to fetch for itself instead of trusting the last tick.
         let pulls_own_rx = match proxy.as_ref() {
             NetworkProxy::Stream(channel) => channel.is_shared_across_fork(),
             NetworkProxy::Datagram(channel) => channel.is_shared_across_fork(),
@@ -1228,11 +1001,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> GlobalStateHandle<Platform, FS> {
             .descriptor_table()
             .with_metadata(fd, |SocketProxy(proxy)| proxy.clone())
             .map_err(|e| match e {
-                // A socket-subsystem fd with NO `SocketProxy` means the index does not name a
-                // live socket in THIS descriptor table -- most often a `TypedFd` whose slot was
-                // recycled for another subsystem. `unreachable!()` here panicked the whole guest
-                // process (chrD89: selkies' `xfconf-query` fork child died this way, which is what
-                // killed the stream). A mistyped fd is an errno, never a panic.
                 line::fd::MetadataError::NoSuchMetadata => {
                     line_util_log::warn!("a socket fd has no SocketProxy metadata in this descriptor table (stale or recycled TypedFd); EBADF, not a panic");
                     Errno::EBADF
@@ -1263,13 +1031,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> GlobalStateHandle<Platform, FS> {
             || match self.net_lock().close(&fd, behavior) {
                 Ok(()) => Ok(()),
                 Err(line::net::errors::CloseError::DataPending) => {
-                    // Only reachable with `SO_LINGER` set to a non-zero timeout
-                    // (`GracefulIfNoPendingData`): `close(2)` with linger unset takes the queued
-                    // bytes and returns, so this is the one branch that can park the calling guest
-                    // thread waiting on `Events::HUP` -- for as long as `linger_timeout` says, and
-                    // that wait is what makes a guest-visible `close(2)` look like a hang (chrD3:
-                    // 38 threads frozen in `sys_close` across 17 host processes). Named so the
-                    // branch is visible instead of inferred.
                     line_util_log::warn!(
                         behavior:? = behavior,
                         linger_ms:? = linger_timeout.map(|t| t.as_millis());
@@ -1305,7 +1066,6 @@ fn parse_type_and_flags(type_and_flags: u32) -> Result<(SockType, SockFlags), Er
 }
 
 impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
-    /// Handle syscall `socket`
     pub(crate) fn sys_socket(
         &self,
         domain: u32,
@@ -1340,22 +1100,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
     ) -> Result<u32, Errno> {
         let files = self.files.borrow();
         let file = match domain {
-            // `AF_INET6` is served by the SAME IPv4 machinery, the way Linux serves a v6 socket
-            // when `net.ipv6.bindv6only` is 0 (its default): one socket accepts both families, and
-            // v4 peers appear as v4-mapped addresses.
-            //
-            // Refusing outright with `EAFNOSUPPORT` is what a kernel built without IPv6 does, and
-            // ordinary server configuration does not survive it. The linuxserver webtop image's
-            // stock nginx config has a `listen [::]:80` line; `socket(AF_INET6)` failing makes
-            // nginx treat it as fatal --
-            // `nginx: [emerg] socket() [::]:80 failed (97: Address family not supported by
-            // protocol)` -- so nginx exits and the desktop has no web front end at all. That is
-            // the whole reason the image could not serve its own UI.
-            //
-            // Only the addresses that HAVE a v4 meaning are accepted (see `parse_sockaddr`'s
-            // `INET6` arm): the wildcard `::`, loopback `::1`, and v4-mapped `::ffff:a.b.c.d`.
-            // A genuine v6 address gets `EADDRNOTAVAIL`, which is honest -- this stack has no IPv6
-            // routing -- rather than pretending to bind something it cannot reach.
             AddressFamily::INET6 | AddressFamily::INET => {
                 let protocol = IPProtocol::try_from(protocol).map_err(|_| {
                     log_unsupported!("protocol = {protocol}");
@@ -1375,12 +1119,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
                         line::net::Protocol::Udp
                     }
                     SockType::Raw => {
-                        // Raw sockets require CAP_NET_RAW on real Linux; this shim's guest always
-                        // runs as a single, fixed, unprivileged identity with no capability model
-                        // (see the shim-wide credentials design), so it's never entitled to one --
-                        // matching what an unprivileged process (e.g. `ping`/`traceroute` without
-                        // the setuid-root/CAP_NET_RAW bit, or inside a container missing that
-                        // capability) sees on real Linux, rather than panicking.
                         log_unsupported!("raw sockets (SOCK_RAW)");
                         return Err(Errno::EPERM);
                     }
@@ -1396,16 +1134,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
                         .with_socket_options_mut(&socket, |options| options.is_v6 = true)?;
                 }
                 files.insert_raw_fd(socket).map_err(|socket| {
-                    // Mirrors the `AddressFamily::UNIX` arm below: `insert_raw_fd` failing
-                    // means the fd table is at its `RLIMIT_NOFILE`/shim-wide limit -- an
-                    // ordinary, guest-triggerable condition (e.g. `setrlimit(RLIMIT_NOFILE,
-                    // small)` then `socket()`, or a server `socket()`/`accept()`ing past its
-                    // fd limit under load), not something that should crash the runner. This
-                    // fd was never exposed to the guest, so there's no pending data to drain
-                    // gracefully -- tear down the network-subsystem-side state
-                    // `initialize_socket`/`net.lock().socket()` already allocated immediately
-                    // (the same way `close_socket`'s own timed-out-wait path does) before
-                    // reporting `EMFILE`.
                     let _ = self
                         .global
                         .net_lock()
@@ -1478,10 +1206,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
             Errno::EINVAL
         })?;
         let (sock1, sock2) = self.do_socketpair(domain, ty, flags, protocol)?;
-        // `socketpair` had NO logging, unlike `sys_socket` next door, which made an fd pair
-        // appear in a trace with no visible origin -- exactly the guesswork that costs hours
-        // when a child inherits one of the two fds and then fails on it (glycin's decoder
-        // receives its D-Bus socket this way via --dbus-fd).
         line_util_log::debug!(
             tid:% = self.tid.get(),
             ty:? = ty,
@@ -1527,9 +1251,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
                     Errno::EMFILE
                 })?;
                 let raw_fd2 = files.insert_raw_fd(typed2).map_err(|typed| {
-                    // `raw_fd1` was inserted successfully just above, so closing it is expected
-                    // to succeed -- but a failure there is an ordinary fd leak, not something
-                    // that may kill the session: the guest's answer is `EMFILE` either way.
                     if let Err(close_err) = self.do_close(raw_fd1) {
                         line_util_log::warn!(
                             tid:% = self.tid.get(),
@@ -1571,8 +1292,6 @@ pub(crate) fn read_sockaddr_from_user<Platform: ShimPlatform>(
                 return Err(Errno::EINVAL);
             }
             let ptr: UserPtr<CSockInetAddr> = UserPtr::from_usize(sockaddr.as_usize());
-            // Note it reads the first 2 bytes (i.e., sa_family) again, but it is not used.
-            // SocketAddrV4 only needs the port and addr.
             let inet_addr = ptr.read_at_offset::<Platform>(0).ok_or(Errno::EFAULT)?;
             Ok(SocketAddress::Inet(SocketAddr::V4(SocketAddrV4::from(
                 inet_addr,
@@ -1582,7 +1301,6 @@ pub(crate) fn read_sockaddr_from_user<Platform: ShimPlatform>(
             let path = sockaddr
                 .to_owned_slice::<Platform>(addrlen)
                 .ok_or(Errno::EFAULT)?;
-            // skip the first two bytes (sa_family)
             let path = &path[offset_of!(CSockUnixAddr, path)..];
             if path.is_empty() {
                 return Ok(SocketAddress::Unix(UnixSocketAddr::Unnamed));
@@ -1592,15 +1310,6 @@ pub(crate) fn read_sockaddr_from_user<Platform: ShimPlatform>(
                     path[1..].to_vec(),
                 )));
             }
-            // Real Linux's `unix(7)` does NOT require `sun_path` to be NUL-terminated when
-            // `addrlen` is sized exactly to `offsetof(sockaddr_un, sun_path) + strlen(path)` (no
-            // trailing NUL byte at all) -- this is a legal, common pattern (confirmed live: real
-            // `dbus-daemon` binds this way, e.g. `/tmp/dbus-xK0Y6NnEUG`, addrlen giving exactly
-            // 20 bytes with no NUL anywhere in them). `CStr::from_bytes_until_nul` previously
-            // required a NUL to be present, incorrectly rejecting this legal form with EINVAL.
-            // Take the NUL-terminated prefix if one exists (the other legal form, a path shorter
-            // than `sun_path`'s buffer with the remainder zero-padded); otherwise the whole slice
-            // is the path verbatim, matching the exact-addrlen form.
             let path_bytes = match path.iter().position(|&b| b == 0) {
                 Some(nul_pos) => &path[..nul_pos],
                 None => path,
@@ -1619,19 +1328,6 @@ pub(crate) fn read_sockaddr_from_user<Platform: ShimPlatform>(
                 groups: nl_addr.groups,
             })
         }
-        // Dual-stack: a `sockaddr_in6` whose address has a v4 meaning becomes that v4 address,
-        // which is how a Linux socket with `bindv6only=0` behaves. See the `INET6` arm of
-        // `sys_socket` for why this matters (stock nginx configs `listen [::]:80`).
-        //
-        // The three that map are the ones real configuration actually uses:
-        //
-        //   `::`                 the wildcard      -> `0.0.0.0`
-        //   `::1`                loopback          -> `127.0.0.1`
-        //   `::ffff:a.b.c.d`     v4-mapped         -> `a.b.c.d`
-        //
-        // Anything else is a real IPv6 address, and this stack has no IPv6 routing to offer it.
-        // `EADDRNOTAVAIL` says exactly that -- the address cannot be assigned here -- rather than
-        // silently binding some unrelated v4 address the caller never asked for.
         AddressFamily::INET6 => {
             if addrlen < size_of::<CSockInet6Addr>() {
                 return Err(Errno::EINVAL);
@@ -1654,8 +1350,6 @@ pub(crate) fn read_sockaddr_from_user<Platform: ShimPlatform>(
                 v4, port,
             ))))
         }
-        // `AddressFamily` is a closed, 4-variant enum, and every other wire value already fails
-        // the `try_from` above with `EAFNOSUPPORT`.
         _ => {
             log_unsupported!("sockaddr with family {family:?}");
             Err(Errno::EAFNOSUPPORT)
@@ -1695,11 +1389,6 @@ pub(crate) fn write_sockaddr_to_user<Platform: ShimPlatform>(
             size_of::<CSockInet6Addr>()
         }
         SocketAddress::Unix(v) => {
-            // `*addrlen` is the guest's DECLARED buffer size, which may be smaller than the full
-            // address (0 and 1 both underflowed the subtraction below: a panic in debug, and in
-            // release a wrapped length that copied the whole path past the guest's buffer). Linux
-            // never fails here: it copies at most the declared length and reports the FULL length
-            // of the address back (see the `Inet` arms above, which do the same).
             if addrlen_val as usize >= size_of::<u16>() {
                 let family_ptr = UserPtrMut::<u16>::from_usize(addr.as_usize());
                 family_ptr
@@ -1707,10 +1396,7 @@ pub(crate) fn write_sockaddr_to_user<Platform: ShimPlatform>(
                     .ok_or(Errno::EFAULT)?;
             }
             match v {
-                UnixSocketAddr::Unnamed => {
-                    // only write family
-                    size_of::<u16>()
-                }
+                UnixSocketAddr::Unnamed => size_of::<u16>(),
                 UnixSocketAddr::Abstract(name) => {
                     let offset = offset_of!(CSockUnixAddr, path);
                     if addrlen_val as usize > offset {
@@ -1732,7 +1418,6 @@ pub(crate) fn write_sockaddr_to_user<Platform: ShimPlatform>(
                     addr.write_slice_at_offset::<Platform>(isize::try_from(offset).unwrap(), name)
                         .ok_or(Errno::EFAULT)?;
                     let null_offset = offset + name.len();
-                    // write null terminator if there is space
                     if addrlen_val as usize > null_offset {
                         addr.write_at_offset::<Platform>(isize::try_from(null_offset).unwrap(), 0)
                             .ok_or(Errno::EFAULT)?;
@@ -1788,8 +1473,6 @@ fn copy_iovs_to_vec<Platform: ShimPlatform>(
     Ok(data)
 }
 
-/// Presents an address of an `AF_INET6` socket (served by the IPv4 stack) as the `sockaddr_in6` a
-/// guest expects: the wildcard becomes `::`, anything else its v4-mapped form.
 fn as_v6_view(addr: SocketAddress) -> SocketAddress {
     match addr {
         SocketAddress::Inet(SocketAddr::V4(v4)) => {
@@ -1809,13 +1492,11 @@ fn as_v6_view(addr: SocketAddress) -> SocketAddress {
     }
 }
 
-/// The duplicated SCM_RIGHTS fds of one message, each with an optional path label.
 type ScmRightsFds<Platform, FS> = (
     AnyDupFds<Platform, FS>,
     alloc::vec::Vec<Option<alloc::string::String>>,
 );
 
-/// What one `recvmsg` returns besides its byte count: the carried fds and the sender's credentials.
 type RecvMsgFds<Platform, FS> = (
     usize,
     AnyDupFds<Platform, FS>,
@@ -1823,8 +1504,6 @@ type RecvMsgFds<Platform, FS> = (
 );
 
 impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
-    /// Whether `sockfd` is an `AF_INET6` socket.
-    /// Whether `sockfd` is a `SOCK_DGRAM` unix socket (see `unix::Task::is_datagram`).
     fn socket_is_unix_datagram(&self, sockfd: u32) -> bool {
         self.files
             .borrow()
@@ -1849,7 +1528,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
             .unwrap_or(false)
     }
 
-    /// Handle syscall `accept`
     pub(crate) fn sys_accept(
         &self,
         sockfd: i32,
@@ -1868,10 +1546,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         if let (Some(addr), Some(remote_addr)) = (addr, remote_addr) {
             let addrlen = addrlen.ok_or(Errno::EFAULT)?;
             if let Err(err) = write_sockaddr_to_user::<Platform>(remote_addr, addr, addrlen) {
-                // If we fail to write the address back to user, we need to close the accepted
-                // socket. Failing to close it leaks an fd (the guest still gets the address
-                // write's errno), which must never take the whole session down with it -- a
-                // reachable `expect` here killed every guest in the process.
                 if let Err(close_err) = self.sys_close(i32::try_from(fd).unwrap()) {
                     line_util_log::warn!(
                         tid:% = self.tid.get(),
@@ -1919,13 +1593,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
                 let raw_fd = files
                     .insert_raw_fd(accepted_file)
                     .map_err(|accepted_file| {
-                        // Mirrors `do_socket`'s identical `insert_raw_fd` handling: a busy server
-                        // `accept()`ing past its fd limit under load is an ordinary,
-                        // guest-triggerable condition on real Linux (which returns `EMFILE` from
-                        // `accept()` itself in exactly this case), not something that should crash
-                        // the runner. The accepted connection was never exposed to the guest, so
-                        // tear down its network-subsystem-side state immediately rather than
-                        // leaking it, before reporting `EMFILE`.
                         let _ = self
                             .global
                             .net_lock()
@@ -1963,7 +1630,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         Ok(u32::try_from(file).unwrap())
     }
 
-    /// Handle syscall `connect`
     pub(crate) fn sys_connect(
         &self,
         fd: i32,
@@ -1977,13 +1643,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
             self.canonicalize_unix_addr(read_sockaddr_from_user::<Platform>(sockaddr, addrlen)?)?;
         self.do_connect(fd, sockaddr)
     }
-    /// Gives a filesystem-path `AF_UNIX` address its canonical spelling: made absolute against the
-    /// caller's working directory, with every symlink expanded.
-    ///
-    /// The address table is keyed by the path string, so `bind("s")` from inside a service
-    /// directory and `connect("/run/service/x/s")` (reached through a symlink) must produce the
-    /// same key. Without this a daemon that `chdir`s and binds a relative name (`s6-ipcserver`) is
-    /// unreachable by anyone who spells the path differently: `ECONNREFUSED`.
     fn canonicalize_unix_addr(&self, addr: SocketAddress) -> Result<SocketAddress, Errno> {
         match addr {
             SocketAddress::Unix(UnixSocketAddr::Path(path)) => {
@@ -2011,7 +1670,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         )
     }
 
-    /// Handle syscall `bind`
     pub(crate) fn sys_bind(
         &self,
         sockfd: i32,
@@ -2021,20 +1679,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         let Ok(sockfd) = u32::try_from(sockfd) else {
             return Err(Errno::EBADF);
         };
-        // Binding an `AF_INET6` address succeeds and listens on nothing.
-        //
-        // This stack has no IPv6 transport, so an IPv6 LISTENER can never receive a packet no
-        // matter what it is bound to -- accepting the bind and never delivering anything to it is
-        // an accurate model of a host with IPv6 configured but no IPv6 connectivity. (Outbound is
-        // different and still mapped: `connect()` to `::1`/`::ffff:a.b.c.d` reaches the v4 address
-        // it names -- see `parse_sockaddr`.)
-        //
-        // Mapping a v6 bind onto the v4 wildcard instead is what fails: an ordinary server config
-        // listens on BOTH families, so `0.0.0.0:80` and `[::]:80` would become the same address
-        // and the second bind returns `EADDRINUSE`. That is what the linuxserver webtop's stock
-        // nginx hit -- `bind() to [::]:80 failed (98: Address already in use)`, logged `[emerg]`,
-        // so nginx exited and the image served nothing. Real Linux avoids the collision with
-        // `IPV6_V6ONLY`, which this shim has no separate address space to implement.
         {
             let ptr: UserPtr<u16> = UserPtr::from_usize(sockaddr.as_usize());
             let fam = ptr.read_at_offset::<Platform>(0);
@@ -2076,7 +1720,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         )
     }
 
-    /// Handle syscall `listen`
     pub(crate) fn sys_listen(&self, sockfd: i32, backlog: u16) -> Result<(), Errno> {
         let Ok(sockfd) = u32::try_from(sockfd) else {
             return Err(Errno::EBADF);
@@ -2092,7 +1735,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         )
     }
 
-    /// Handle syscall `sendto`
     pub(crate) fn sys_sendto(
         &self,
         fd: i32,
@@ -2161,7 +1803,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         res
     }
 
-    /// Handle syscall `sendmsg`
     pub(crate) fn sys_sendmsg(
         &self,
         fd: i32,
@@ -2177,11 +1818,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
             .to_owned_slice::<Platform>(msg.msg_iovlen.min(UIO_MAXIOV))
             .and_then(|iovs| copy_iovs_to_vec::<Platform>(&iovs).ok())
             .map(|data| {
-                // Full-length hex dump (bounded at 4096B so a giant payload can't blow up the
-                // log line) -- a 64B preview silently hid a wire-protocol corruption past that
-                // offset in a real Wayland `wl_registry.bind` message (424B) that only manifested
-                // as a downstream "error in client communication" from the compositor; see the
-                // `sys_sendmsg`-preview investigation this comment documents.
                 let n = data.len().min(4096);
                 alloc::format!("{:02x?}", &data[..n])
             });
@@ -2195,16 +1831,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         );
         result
     }
-    /// Parses `SCM_RIGHTS` cmsgs out of a raw `msg_control` byte buffer (already copied in from
-    /// user memory), resolving each donated raw fd via the same per-subsystem
-    /// `crate::FilesState::run_on_raw_fd` dispatch `dup()`/`fork()` already use, then
-    /// [`line::fd::Descriptors::duplicate`]-ing it into a fresh global-table entry the sender
-    /// no longer owns exclusively -- exactly `dup()`'s own primitive, giving the eventual
-    /// receiver (a different `Task`, possibly a different process, with its own separate raw fd
-    /// table) an independent reference to the SAME underlying open file description, matching
-    /// real Linux `SCM_RIGHTS` semantics. Any cmsg that isn't `SOL_SOCKET`/`SCM_RIGHTS` is
-    /// ignored (Linux itself only interprets a handful of `SOL_SOCKET`-level cmsg types; none of
-    /// the others line doesn't otherwise support are safety-relevant to reject outright).
     fn resolve_scm_rights_fds(&self, control: &[u8]) -> Result<ScmRightsFds<Platform, FS>, Errno> {
         let mut fds = alloc::vec::Vec::new();
         let mut specs = alloc::vec::Vec::new();
@@ -2349,11 +1975,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
                 .ok_or(Errno::EFAULT)?
                 .into_vec()
         };
-        let diag_iovlen = msg.msg_iovlen;
-        line_util_log::debug!(
-            sockfd:% = sockfd, controllen:% = control.len(), iovlen:% = diag_iovlen;
-            "diag-sendmsg"
-        );
         if msg.msg_iovlen > UIO_MAXIOV {
             return Err(Errno::EMSGSIZE);
         }
@@ -2404,7 +2025,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         res
     }
 
-    /// Handle syscall `sendmmsg`
     pub(crate) fn sys_sendmmsg(
         &self,
         fd: i32,
@@ -2418,8 +2038,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
 
         let vlen = (vlen as usize).min(UIO_MAXIOV);
 
-        // Linux looks up the fd before touching vlen/msgvec, so a bogus fd
-        // takes priority over a bogus msgvec pointer or vlen == 0.
         self.files.borrow().with_socket(
             &self.global,
             sockfd,
@@ -2458,7 +2076,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         Ok(sent)
     }
 
-    /// Handle syscall `recvfrom`
     pub(crate) fn sys_recvfrom(
         &self,
         fd: i32,
@@ -2522,19 +2139,11 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         }
 
         if flags.contains(ReceiveFlags::TRUNC) {
-            // the actual message size
             Ok(size)
         } else {
-            // the number of bytes copied
             Ok(capped_size)
         }
     }
-    /// Receive data from a socket.
-    ///
-    /// `source_addr` can be provided to receive the source address if available.
-    ///
-    /// On success, returns the number of bytes received. Note that for datagram sockets,
-    /// this may be larger than the provided buffer length as the excessive data will be truncated.
     fn do_recvfrom(
         &self,
         sockfd: u32,
@@ -2546,17 +2155,12 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         let files = self.files.borrow();
         let raw_fd = usize::try_from(sockfd).or(Err(Errno::EBADF))?;
         let (size, addr) = {
-            // We need to do this cell dance because otherwise Rust can't recognize that the two
-            // closures are mutually exclusive.
             let buf: core::cell::RefCell<&mut [u8]> = core::cell::RefCell::new(buf);
             files.with_socket_netlink(
                 &self.global,
                 raw_fd.trunc(),
                 |fd| {
                     let mut addr = None;
-                    // The inet ring honours PEEK but has no wait-for-full support, so WAITALL is
-                    // dropped here rather than silently short-reading a caller that asked Linux
-                    // for the full amount.
                     let size = self.global.receive(
                         &self.wait_cx(),
                         fd,
@@ -2592,8 +2196,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         Ok(size)
     }
 
-    /// `do_recvfrom`'s own superset for `recvmsg`: also returns any `SCM_RIGHTS` fds delivered
-    /// alongside the bytes read (always empty for a non-Unix socket, which never carries them).
     fn do_recvfrom_with_fds(
         &self,
         sockfd: u32,
@@ -2613,9 +2215,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
                 raw_fd.trunc(),
                 |fd| {
                     let mut addr = None;
-                    // The inet ring honours PEEK but has no wait-for-full support, so WAITALL is
-                    // dropped here rather than silently short-reading a caller that asked Linux
-                    // for the full amount.
                     let size = self.global.receive(
                         &self.wait_cx(),
                         fd,
@@ -2652,7 +2251,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         Ok((size, fds, creds_cell.get()))
     }
 
-    /// Handle syscall `recvmsg`
     pub(crate) fn sys_recvmsg(
         &self,
         fd: i32,
@@ -2663,38 +2261,17 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
             return Err(Errno::EBADF);
         };
 
-        line_util_log::debug!(
-            tid:% = self.tid.get(),
-            fd:% = sockfd,
-            flags:? = flags;
-            "DIAG sys_recvmsg: entry"
-        );
-
-        // CMSG_CLOEXEC is honored: do_recvmsg sets FD_CLOEXEC on every SCM_RIGHTS fd it delivers
-        // when this flag is present (see AnyDupFd::insert_into's own cloexec parameter).
-        //
-        // `MSG_PEEK`/`MSG_WAITALL` are accepted: Linux accepts both on `AF_UNIX` stream and
-        // seqpacket sockets (and on inet ones), and `unix.rs` already implemented PEEK. EINVAL
-        // here made Mojo's IPC channel reject the very flags it uses. `do_recvfrom_with_fds`
-        // drops WAITALL again for an inet socket, whose ring has no wait-for-full support.
-        let mut supported_flags =
-            ReceiveFlags::DONTWAIT | ReceiveFlags::TRUNC | ReceiveFlags::CMSG_CLOEXEC;
-        if !self.global.platform.env_flag("LINE_UNIX_RECV_FIDELITY_OFF") {
-            supported_flags |= ReceiveFlags::PEEK | ReceiveFlags::WAITALL;
-        }
+        let supported_flags = ReceiveFlags::DONTWAIT
+            | ReceiveFlags::TRUNC
+            | ReceiveFlags::CMSG_CLOEXEC
+            | ReceiveFlags::PEEK
+            | ReceiveFlags::WAITALL;
         if flags.intersects(supported_flags.complement()) {
             log_unsupported!("Unsupported recvmsg flags: {:?}", flags);
             return Err(Errno::EINVAL);
         }
 
-        let result = self.do_recvmsg(sockfd, msg_ptr, flags);
-        line_util_log::debug!(
-            tid:% = self.tid.get(),
-            fd:% = sockfd,
-            result:? = result;
-            "DIAG sys_recvmsg: returning"
-        );
-        result
+        self.do_recvmsg(sockfd, msg_ptr, flags)
     }
     fn do_recvmsg(
         &self,
@@ -2704,16 +2281,11 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
     ) -> Result<usize, Errno> {
         let msg = msg_ptr.read_at_offset::<Platform>(0).ok_or(Errno::EFAULT)?;
 
-        // Copy fields out of the packed struct to avoid unaligned references.
         let msg_name = msg.msg_name;
         let msg_iov = msg.msg_iov;
         let msg_iovlen = msg.msg_iovlen;
         let msg_control = msg.msg_control;
         let msg_controllen = msg.msg_controllen;
-        line_util_log::debug!(
-            sockfd:% = sockfd, iovlen:% = msg_iovlen, controllen:% = msg_controllen;
-            "diag-recvmsg"
-        );
 
         if msg_iovlen > UIO_MAXIOV {
             return Err(Errno::EMSGSIZE);
@@ -2727,22 +2299,15 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
             capacity.checked_add(iov.iov_len).ok_or(Errno::EINVAL)
         })?;
 
-        // Perform a single recv into a contiguous buffer.
         let want_source = msg_name.as_usize() != 0;
         let mut source_addr = None;
         let mut ret_flags = ReceiveFlags::empty();
 
-        // Heap-allocate the recv buffer to avoid stack overflow for large iovecs.
         let mut buffer = alloc::vec::Vec::new();
         buffer
             .try_reserve_exact(total_iov_capacity)
             .map_err(|_| Errno::ENOMEM)?;
         buffer.resize(total_iov_capacity, 0);
-        // A zero-capacity receive on a unix datagram socket still dequeues one message, and Linux
-        // reports `MSG_TRUNC` when that message was non-empty. The unix layer copies nothing into
-        // an empty buffer, so receive into a one-byte probe instead: the message is dequeued, and
-        // `size > total_iov_capacity` marks it as non-empty. The probe byte is never copied to the
-        // caller. The size reported for a truncated read is then 1, not the datagram's length.
         let mut probe = [0u8; 1];
         let recv_buf: &mut [u8] = if total_iov_capacity == 0 && self.socket_is_unix_datagram(sockfd)
         {
@@ -2765,40 +2330,8 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
             ret_flags.insert(ReceiveFlags::TRUNC);
         }
 
-        // Scatter the received data across iovecs sequentially.
         let data_to_copy = size.min(total_iov_capacity);
 
-        // Mirrors sys_sendmsg's own full-length (bounded 4096B) hex-dump preview -- recvmsg had
-        // none before this (69th pass, xfwm4/xfconf D-Bus-payload investigation), so a caller's
-        // OWN outgoing method calls were visible in a debug trace but never the peer's replies,
-        // making it impossible to tell "sent a request, got a real reply" apart from "sent a
-        // request, reply never arrived" from logs alone. Dumped BEFORE the TRUNC/scatter logic
-        // above so this always reflects the real bytes read off the wire even when the caller's
-        // iovec is smaller than `size`.
-        line_util_log::debug!(
-            tid:% = self.tid.get(),
-            fd:% = sockfd,
-            preview:? = alloc::format!("{:02x?}", &recv_buf[..data_to_copy.min(4096)]);
-            "DIAG sys_recvmsg: payload"
-        );
-        // Mirrors the `line_diag::socket_read` hook `sys_read`/`sys_readv` already carry
-        // (`syscalls/file.rs`): a dedicated, comm-filterable, cheap-when-unset target so a caller
-        // investigating one process's wire bytes doesn't have to pay for the whole
-        // `syscalls::net` module's debug output (every socket, every process). `recvmsg` was
-        // never covered by this -- real X11/Xtrans/ICE clients (Xlib, GLib's GDBusConnection) use
-        // `recvmsg`, not plain `read`, so a caller who only enabled `line_diag::socket_read`
-        // expecting to see an X11 connection's bytes saw nothing at all.
-        if crate::diag::is_socket_read_target_comm(&self.comm.get()) {
-            line_util_log::__private::tracing::event!(
-                target: "line_diag::socket_read",
-                line_util_log::__private::tracing::Level::DEBUG,
-                tid = %self.tid.get(),
-                fd = %sockfd,
-                size = %size,
-                preview = ?alloc::format!("{:02x?}", &recv_buf[..data_to_copy.min(4096)]),
-                "DIAG sys_recvmsg: payload"
-            );
-        }
         let mut offset = 0usize;
         for iov in &iovs {
             if offset >= data_to_copy {
@@ -2815,14 +2348,11 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         }
 
         let total_received = if flags.contains(ReceiveFlags::TRUNC) {
-            // the actual message size
             size
         } else {
-            // the number of bytes copied
             size.min(total_iov_capacity)
         };
 
-        // Write back source address if requested.
         if want_source {
             let addrlen_ptr = UserPtrMut::<u32>::from_usize(
                 msg_ptr.as_usize()
@@ -2836,22 +2366,14 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
                 };
                 write_sockaddr_to_user::<Platform>(src_addr, msg_name, addrlen_ptr)?;
             } else {
-                // No source address (e.g. connected stream socket) — zero out msg_namelen.
                 addrlen_ptr
                     .write_at_offset::<Platform>(0, 0u32)
                     .ok_or(Errno::EFAULT)?;
             }
         }
 
-        // Deliver any SCM_RIGHTS fds: allocate each a fresh raw fd number in THIS (the
-        // receiving) task's own fd table -- `insert_into` is exactly `socketpair()`'s own
-        // per-subsystem `insert_raw_fd` dispatch, reused here for the cross-process-donation
-        // case. A fd that doesn't fit under the receiver's own RLIMIT_NOFILE is simply dropped
-        // (closed) rather than failing the whole read, matching real Linux: the byte payload it
-        // was sent alongside is still genuinely delivered.
         let cloexec = flags.contains(ReceiveFlags::CMSG_CLOEXEC);
         let mut written_fds = alloc::vec::Vec::new();
-        // Set when a donated fd had to be dropped below, so the read can report `MSG_CTRUNC`.
         let mut dropped_fd = false;
         for fd in fds {
             let carried_spec = match &fd {
@@ -2865,11 +2387,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
             match inserted {
                 Ok(raw_fd) => written_fds.push(raw_fd),
                 Err(Errno::EMFILE) => {
-                    // Linux closes an over-limit donated fd and reports `MSG_CTRUNC` rather than
-                    // failing the read. Closing it also matters here for a carried unix socket:
-                    // the hold its sender counted is only released when this fd is adopted or
-                    // dropped, so an unrebuilt spec leaks its shared connection slot for the
-                    // whole session.
                     if let Some(spec) = carried_spec {
                         crate::syscalls::unix::UnixSocket::release_unadopted_carry(
                             &self.global,
@@ -2878,15 +2395,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
                     }
                 }
                 Err(e) => {
-                    // The `EMFILE` rule above, generalized to EVERY way a donated fd can fail to
-                    // be rebuilt: the fd is DROPPED and the read still succeeds (with
-                    // `MSG_CTRUNC`), never turned into `recvmsg`'s own errno. The bytes were
-                    // already consumed from the socket by the time we get here, so returning `Err`
-                    // loses a perfectly good message -- which is exactly what killed every
-                    // Chromium child: one un-rebuildable memfd made the child's Mojo `recvmsg`
-                    // answer ENOENT, so the invitation was never seen and the child terminated
-                    // itself after 15 s. Linux behaves this way for a reason: an ancillary
-                    // failure is never a transport failure.
                     if let Some(spec) = carried_spec {
                         line_util_log::warn!(
                             "recvmsg: rebuilding a carried SCM_RIGHTS fd failed errno={e:?} spec={spec}"
@@ -2905,7 +2413,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
             core::mem::offset_of!(line_common_linux::UserMsgHdr, msg_controllen);
         let controllen_ptr =
             UserPtrMut::<usize>::from_usize(msg_ptr.as_usize() + controllen_offset);
-        // Ancillary data: SCM_RIGHTS fds, then SCM_CREDENTIALS if SO_PASSCRED is on.
         let mut out = alloc::vec::Vec::new();
         if !written_fds.is_empty() {
             let payload_len = written_fds.len() * size_of::<i32>();
@@ -2932,10 +2439,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
             out.extend_from_slice(&cred.uid.to_ne_bytes());
             out.extend_from_slice(&cred.gid.to_ne_bytes());
         }
-        // A caller with `SO_PASSCRED` on but no control buffer (`msg_control` NULL) must still get
-        // its bytes: Linux drops the ancillary data and raises `MSG_CTRUNC`, it does not fail the
-        // read. Without this the first `recvmsg` after `SO_PASSCRED` started taking effect would
-        // fault writing the cmsg through a NULL pointer.
         let control_capacity = if msg_control.as_usize() == 0 {
             0
         } else {
@@ -2949,10 +2452,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
             let written = out.len().min(control_capacity);
             if written < out.len() {
                 ret_flags.insert(ReceiveFlags::CTRUNC);
-                // Linux's `scm_detach_fds` installs only the fds that FIT and closes the rest;
-                // leaving them open leaks one descriptor per truncated message, and for a carried
-                // unix socket it also keeps the sender's shared-connection hold counted (a hold
-                // only goes away when the fd is adopted or dropped), so the slot never frees.
                 let delivered =
                     control_capacity.saturating_sub(size_of::<CmsgHdr>()) / size_of::<i32>();
                 for raw_fd in written_fds.iter().skip(delivered) {
@@ -2971,7 +2470,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
                 .ok_or(Errno::EFAULT)?;
         }
 
-        // Write back msg_flags with any status flags (e.g. MSG_TRUNC).
         let flags_offset = core::mem::offset_of!(line_common_linux::UserMsgHdr, msg_flags);
         let flags_ptr = UserPtrMut::<ReceiveFlags>::from_usize(msg_ptr.as_usize() + flags_offset);
         let out_flags = if dropped_fd {
@@ -2986,7 +2484,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         Ok(total_received)
     }
 
-    /// Handle syscall `recvmmsg`
     pub(crate) fn sys_recvmmsg(
         &self,
         fd: i32,
@@ -3002,8 +2499,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
             return Err(Errno::EINVAL);
         }
 
-        // Linux's `do_recvmmsg` validates the timespec before looking up the fd,
-        // so a bad timeout takes precedence over EBADF.
         let timeout_duration = timeout.read::<Platform>()?;
 
         let Ok(sockfd) = u32::try_from(fd) else {
@@ -3012,8 +2507,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
 
         let vlen = vlen as usize;
 
-        // Linux looks up the fd before touching vlen/msgvec, so a bogus fd
-        // takes priority over a bogus msgvec pointer or vlen == 0.
         let inet_proxy = self.files.borrow().with_socket(
             &self.global,
             sockfd,
@@ -3025,8 +2518,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
             return Ok(0);
         }
 
-        // A `None` deadline means either no user-supplied timeout or a saturating overflow
-        // — both are treated as "no deadline".
         let deadline = timeout_duration.and_then(|d| self.global.platform.now().checked_add(d));
 
         let stride = size_of::<UserMmsgHdr>();
@@ -3037,7 +2528,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
             return Err(Errno::EFAULT);
         }
 
-        // WAITFORONE is mmsg-only; the inner recvmsg doesn't recognize it.
         let waitforone = flags.contains(ReceiveFlags::WAITFORONE);
         let mut iter_flags = flags.difference(ReceiveFlags::WAITFORONE);
         let mut received: usize = 0;
@@ -3069,7 +2559,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
                 iter_flags.insert(ReceiveFlags::DONTWAIT);
             }
 
-            // Per the man page, the timeout is checked only after the receipt of each datagram.
             if let Some(deadline) = deadline
                 && self.global.platform.now() >= deadline
             {
@@ -3078,20 +2567,13 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         }
 
         if received == 0 {
-            // The only way to exit the loop with received=0 is via an inner
-            // recvmsg error; EAGAIN is the conservative fallback for the
-            // structurally unreachable case.
             return Err(last_err.unwrap_or(Errno::EAGAIN));
         }
 
-        // Stash the suppressed async socket error back onto the socket.
         if let (Some(async_error), Some(proxy)) = (async_error_to_restore, inet_proxy) {
             proxy.set_async_error(async_error);
         }
 
-        // Match Linux's `__sys_recvmmsg`: the remaining timespec is only
-        // written back when at least one datagram was received. A write
-        // EFAULT here overrides the success return, mirroring Linux.
         let remaining = deadline
             .and_then(|d| d.checked_duration_since(&self.global.platform.now()))
             .unwrap_or(core::time::Duration::ZERO);
@@ -3113,18 +2595,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         let Ok(sockfd) = u32::try_from(sockfd) else {
             return Err(Errno::EBADF);
         };
-        // `ENOPROTOOPT`, not `EINVAL` -- same contract as `sys_getsockopt`, whose own comment
-        // records the failure that exposed it.
-        // `SO_PASSCRED` only has meaning on `AF_UNIX`, where `unix.rs` stores the flag and
-        // `recvmsg` then attaches an `SCM_CREDENTIALS` cmsg carrying the sender's credentials.
-        // Dispatching it there is what makes the option take effect; returning `Ok(())` here
-        // without dispatching is what kept it a no-op, leaving `passcred` false forever so a
-        // receiver that enabled it -- Chromium's crashpad handler -- never received the cmsg it
-        // asked for and gave up with "missing credentials".
-        //
-        // Every other family has no credential passing to turn on, so it keeps accepting the
-        // option while ignoring it: inet's own `setsockopt` answers `Ok(())` for it, and netlink
-        // (which reaches neither arm) must keep doing the same rather than start failing.
         if level == SOL_SOCKET && optname == SO_PASSCRED {
             return match self.do_setsockopt(
                 sockfd,
@@ -3157,7 +2627,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         )
     }
 
-    /// Handle syscall `getsockopt`
     pub(crate) fn sys_getsockopt(
         &self,
         sockfd: i32,
@@ -3169,22 +2638,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         let Ok(sockfd) = u32::try_from(sockfd) else {
             return Err(Errno::EBADF);
         };
-        // `ENOPROTOOPT`, not `EINVAL`. Callers branch on exactly this distinction: `ENOPROTOOPT`
-        // means "this kernel does not know that option", which every portable caller is written
-        // to shrug off, while `EINVAL` means "your arguments are malformed", which is a bug on
-        // the caller's side and is escalated as a hard error. Linux itself answers an unknown
-        // level/optname with `ENOPROTOOPT`.
-        //
-        // Found via a real failure, not by reading the manual: `getsockopt(SOL_SOCKET, 77)` is
-        // `SO_PEERPIDFD` (Linux 6.5+), which zbus queries to identify a D-Bus peer without a
-        // pid-reuse race. On any older kernel it returns `ENOPROTOOPT` and zbus falls back to
-        // `SO_PEERCRED`, which this shim already implements and answers correctly. Returning
-        // `EINVAL` instead turned that optional probe into a fatal transport error, surfacing to
-        // the user as `D-Bus error: I/O error: Invalid argument (os error 22)` -- which is how a
-        // MATE desktop under Line lost ALL icon and image decoding: GdkPixbuf delegates to
-        // glycin, glycin decodes out-of-process over a D-Bus peer connection, so every PNG load
-        // failed and `mate-panel` aborted outright (`Gtk:ERROR ... ensure_surface_for_gicon`)
-        // while `marco` respawned in a loop.
         let optname = SocketOptionName::try_from(level, optname).ok_or_else(|| {
             log_unsupported!("getsockopt(level = {level}, optname = {optname})");
             Errno::ENOPROTOOPT
@@ -3207,9 +2660,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
             .ok_or(Errno::EFAULT)?;
         Ok(())
     }
-    /// Actual implementation of `getsockopt`
-    ///
-    /// Returns the length of the option value written to `optval` on success.
     fn do_getsockopt(
         &self,
         sockfd: u32,
@@ -3225,7 +2675,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         )
     }
 
-    /// Handle syscall `getsockname`
     pub(crate) fn sys_getsockname(
         &self,
         sockfd: i32,
@@ -3260,7 +2709,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         )
     }
 
-    /// Handle syscall `getpeername`
     pub(crate) fn sys_getpeername(
         &self,
         sockfd: i32,
@@ -3295,7 +2743,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         )
     }
 
-    /// Handle syscall `shutdown`
     pub(crate) fn sys_shutdown(&self, sockfd: i32, how: i32) -> Result<(), Errno> {
         let Ok(sockfd) = u32::try_from(sockfd) else {
             return Err(Errno::EBADF);
@@ -3303,9 +2750,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         self.do_shutdown(sockfd, how)
     }
     fn do_shutdown(&self, sockfd: u32, how: i32) -> Result<(), Errno> {
-        // Linux validates the fd (EBADF, ENOTSOCK) before `how` (EINVAL),
-        // so resolve the socket through `with_socket` first and validate `how`
-        // only inside the matching branch.
         self.files.borrow().with_socket(
             &self.global,
             sockfd,
@@ -3352,7 +2796,6 @@ mod tests {
     extern crate alloc;
     extern crate std;
 
-    // Compile-time layout check: UserMsgHdr must match Linux's struct user_msghdr.
     const _USER_MSG_HDR_SIZE: () = assert!(
         core::mem::size_of::<line_common_linux::UserMsgHdr>()
             == core::mem::size_of::<libc::msghdr>()
@@ -3364,15 +2807,6 @@ mod tests {
     const SERVER_PORT: u16 = 8080;
     const CLIENT_PORT: u16 = 8081;
 
-    /// Regression test: a sockaddr with `sa_family` set to `AF_INET6` used to unconditionally
-    /// panic (`todo!("unsupported family {family:?}")`) in `read_sockaddr_from_user`, crashing
-    /// the whole runner -- reachable from any guest `connect`/`bind`/`sendto`/`sendmsg` call,
-    /// independent of which family the fd itself was created with (e.g. IPv6 being the default
-    /// result of DNS resolution on many systems, or a mismatched sockaddr passed to an unrelated
-    /// fd). `AddressFamily` is a closed, 4-variant enum (any other wire value already correctly
-    /// fails with `EAFNOSUPPORT` above the old panic site), so `INET6` is the only variant that
-    /// reaches the shim but is genuinely unimplemented; IPv6 is now served (v4-mapped), so a truncated `sockaddr_in6`
-    /// must fail cleanly with `EINVAL`, not panic.
     #[test]
     fn read_sockaddr_from_user_rejects_unsupported_families_instead_of_panicking() {
         let mut buf = [0u8; core::mem::size_of::<CSockInetAddr>()];
@@ -3388,11 +2822,6 @@ mod tests {
         );
     }
 
-    /// `AF_NETLINK` is a genuinely supported family (the udev `NETLINK_KOBJECT_UEVENT` shim in
-    /// `netlink.rs` routes `socket`/`bind`/`getsockname` through here), so `read_sockaddr_from_user`
-    /// must parse a `sockaddr_nl` into `SocketAddress::Netlink { pid, groups }` -- not reject it
-    /// (and never panic). Guards against regressing the netlink support added for the XFCE/udev
-    /// session binder.
     #[test]
     fn read_sockaddr_from_user_parses_supported_netlink_family() {
         let mut buf = [0u8; core::mem::size_of::<CSockNetlinkAddr>()];
@@ -3407,13 +2836,6 @@ mod tests {
         );
     }
 
-    /// Regression test: `socket(AF_INET, ...)` used to unconditionally panic
-    /// (`unimplemented!()`) when `insert_raw_fd` failed because the fd table was at its
-    /// `RLIMIT_NOFILE`/shim-wide limit -- an ordinary, guest-triggerable condition (e.g. a
-    /// server hitting its fd limit under load, or a guest explicitly lowering its own
-    /// `RLIMIT_NOFILE`), not something that should crash the runner. Confirms it now returns
-    /// `EMFILE`, matching the already-correct `AddressFamily::UNIX` sibling arm right below the
-    /// old panic site.
     #[test]
     fn socket_fails_with_emfile_instead_of_panicking_at_the_fd_limit() {
         use line_common_linux::{Rlimit, RlimitResource};
@@ -3444,8 +2866,6 @@ mod tests {
             .expect("close socket failed");
     }
 
-    /// Helper to read SO_ERROR from a socket via getsockopt.
-    /// Returns the errno integer value (0 means no error).
     fn get_so_error(task: &TestTask, sockfd: u32) -> u32 {
         let mut optval: u32 = 0xDEAD;
         let len = task
@@ -3515,7 +2935,6 @@ mod tests {
         task.do_listen(server, 1)
             .expect("Failed to listen on socket");
 
-        // Create an epoll instance and register the server fd for EPOLLIN
         let epfd = task
             .sys_epoll_create(line_common_linux::EpollCreateFlags::empty())
             .expect("failed to create epoll");
@@ -3524,15 +2943,10 @@ mod tests {
 
         let buf = "Hello, world!";
         let child_handle = std::thread::spawn(move || {
-            std::thread::sleep(core::time::Duration::from_millis(200)); // Give server time to start
+            std::thread::sleep(core::time::Duration::from_millis(200));
             match option {
                 "sendto" | "sendmsg" => std::process::Command::new("nc")
-                    .args([
-                        "-w", // timeout for connects and final net reads
-                        "1",
-                        TUN_IP_ADDR_STR,
-                        SERVER_PORT.to_string().as_str(),
-                    ])
+                    .args(["-w", "1", TUN_IP_ADDR_STR, SERVER_PORT.to_string().as_str()])
                     .stdout(std::process::Stdio::piped())
                     .output(),
                 "recvfrom" | "recvmsg" => std::process::Command::new("sh")
@@ -3548,7 +2962,6 @@ mod tests {
         });
 
         if is_nonblocking {
-            // wait on epoll for server to be readable (incoming connection)
             let mut events = [line_common_linux::EpollEvent { events: 0, data: 0 }; 2];
             let n = epoll_wait(task, epfd, &mut events);
             assert_eq!(n, 1);
@@ -3660,11 +3073,11 @@ mod tests {
                     _ => unreachable!(),
                 };
                 if test_trunc {
-                    assert!(recv_buf.iter().all(|&b| b == 0)); // buf remains unchanged
+                    assert!(recv_buf.iter().all(|&b| b == 0));
                 } else {
                     assert_eq!(recv_buf[..n], buf.as_bytes()[..n]);
                 }
-                assert_eq!(n, buf.len()); // even with truncation, it returns the actual length
+                assert_eq!(n, buf.len());
                 let _ = child_handle.join().expect("Failed to wait for client");
             }
             _ => panic!("Unknown option"),
@@ -3675,8 +3088,6 @@ mod tests {
     }
 
     fn test_tcp_socket_with_external_client(port: u16, is_nonblocking: bool, test_trunc: bool) {
-        // A host without a usable TUN device is a missing capability, not a shim defect, so the
-        // TUN-backed tests report as skipped there instead of failing (see `init_tun_platform`).
         let Some(task) = init_tun_platform(TUN_DEVICE_NAME) else {
             return;
         };
@@ -3699,8 +3110,6 @@ mod tests {
     }
 
     fn test_tcp_socket_send(is_nonblocking: bool, test_trunc: bool) {
-        // A host without a usable TUN device is a missing capability, not a shim defect, so the
-        // TUN-backed tests report as skipped there instead of failing (see `init_tun_platform`).
         let Some(task) = init_tun_platform(TUN_DEVICE_NAME) else {
             return;
         };
@@ -3749,8 +3158,6 @@ mod tests {
 
     #[test]
     fn test_tun_tcp_connection_refused() {
-        // A host without a usable TUN device is a missing capability, not a shim defect, so the
-        // TUN-backed tests report as skipped there instead of failing (see `init_tun_platform`).
         let Some(task) = init_tun_platform(TUN_DEVICE_NAME) else {
             return;
         };
@@ -3776,14 +3183,11 @@ mod tests {
         let so_err = get_so_error(&task, socket_fd2);
         assert_eq!(so_err, i32::from(Errno::ECONNREFUSED).cast_unsigned());
 
-        // Second read should be cleared (self-clearing semantics)
         assert_eq!(get_so_error(&task, socket_fd2), 0);
     }
 
     #[test]
     fn test_tun_tcp_socket_as_client() {
-        // A host without a usable TUN device is a missing capability, not a shim defect, so the
-        // TUN-backed tests report as skipped there instead of failing (see `init_tun_platform`).
         let Some(task) = init_tun_platform(TUN_DEVICE_NAME) else {
             return;
         };
@@ -3801,7 +3205,6 @@ mod tests {
         });
         std::thread::sleep(core::time::Duration::from_secs(1));
 
-        // Client socket
         let client_fd = task
             .do_socket(AddressFamily::INET, SockType::Stream, SockFlags::empty(), 0)
             .expect("failed to create client socket");
@@ -3825,8 +3228,8 @@ mod tests {
         assert_eq!(n, buf.len());
 
         let linger = line_common_linux::Linger {
-            onoff: 1,   // enable linger
-            linger: 60, // timeout in seconds
+            onoff: 1,
+            linger: 60,
         };
         let optval = UserPtr::from_usize((&raw const linger).cast::<u8>() as usize);
         task.do_setsockopt(
@@ -3854,7 +3257,6 @@ mod tests {
         is_nonblocking: bool,
         op: &str,
     ) {
-        // Server socket and bind
         let server_fd = task
             .do_socket(
                 AddressFamily::INET,
@@ -3878,7 +3280,6 @@ mod tests {
             task.do_getsockname(server_fd).expect("getsockname failed")
         );
 
-        // Create an epoll instance and register the server fd for EPOLLIN
         let epfd = task
             .sys_epoll_create(line_common_linux::EpollCreateFlags::empty())
             .expect("failed to create epoll");
@@ -3888,11 +3289,11 @@ mod tests {
         let msg = "Hello from client";
         let mut child = std::process::Command::new("nc")
             .args([
-                "-u", // udp mode
-                "-N", // Shutdown the network socket after EOF on stdin
-                "-q", // quit after EOF on stdin and delay of secs
+                "-u",
+                "-N",
+                "-q",
                 "1",
-                "-p", // Specify local port for remote connects
+                "-p",
                 CLIENT_PORT.to_string().as_str(),
                 TUN_IP_ADDR_STR,
                 SERVER_PORT.to_string().as_str(),
@@ -3910,7 +3311,6 @@ mod tests {
             drop(stdin);
         }
 
-        // Server receives and inspects sender addr
         let mut recv_buf = [0u8; 48];
         let mut recv_flags = ReceiveFlags::empty();
         if test_trunc && set_trunc_flag {
@@ -3926,11 +3326,7 @@ mod tests {
                 assert_eq!(fd, server_fd);
             }
         }
-        let recv_len = if test_trunc {
-            8 // intentionally small size to test truncation
-        } else {
-            recv_buf.len()
-        };
+        let recv_len = if test_trunc { 8 } else { recv_buf.len() };
         let source_addr = [0u8; core::mem::size_of::<CSockInetAddr>()];
         let n = match op {
             "recvfrom" => {
@@ -3973,11 +3369,11 @@ mod tests {
         )
         .ok();
         if test_trunc && set_trunc_flag {
-            assert_eq!(n, msg.len()); // return the actual length of the datagram rather than the received length
-            assert_eq!(recv_buf[..8], msg.as_bytes()[..8]); // only part of the message is received
+            assert_eq!(n, msg.len());
+            assert_eq!(recv_buf[..8], msg.as_bytes()[..8]);
         }
         if test_trunc && !set_trunc_flag {
-            assert_eq!(n, 8); // returns the size of the copied data, not the actual message length
+            assert_eq!(n, 8);
             assert_eq!(recv_buf[..n], msg.as_bytes()[..n]);
         }
         if !test_trunc {
@@ -3996,8 +3392,6 @@ mod tests {
 
     #[test]
     fn test_tun_blocking_udp_server_socket() {
-        // A host without a usable TUN device is a missing capability, not a shim defect, so the
-        // TUN-backed tests report as skipped there instead of failing (see `init_tun_platform`).
         let Some(task) = init_tun_platform(TUN_DEVICE_NAME) else {
             return;
         };
@@ -4007,8 +3401,6 @@ mod tests {
 
     #[test]
     fn test_tun_nonblocking_udp_server_socket() {
-        // A host without a usable TUN device is a missing capability, not a shim defect, so the
-        // TUN-backed tests report as skipped there instead of failing (see `init_tun_platform`).
         let Some(task) = init_tun_platform(TUN_DEVICE_NAME) else {
             return;
         };
@@ -4018,8 +3410,6 @@ mod tests {
 
     #[test]
     fn test_tun_blocking_udp_server_socket_with_truncation() {
-        // A host without a usable TUN device is a missing capability, not a shim defect, so the
-        // TUN-backed tests report as skipped there instead of failing (see `init_tun_platform`).
         let Some(task) = init_tun_platform(TUN_DEVICE_NAME) else {
             return;
         };
@@ -4030,15 +3420,10 @@ mod tests {
 
     #[test]
     fn test_tun_udp_client_socket_without_server() {
-        // We do not support loopback yet, so this test only checks that
-        // the client can send packets without a server.
-        // A host without a usable TUN device is a missing capability, not a shim defect, so the
-        // TUN-backed tests report as skipped there instead of failing (see `init_tun_platform`).
         let Some(task) = init_tun_platform(TUN_DEVICE_NAME) else {
             return;
         };
 
-        // Client socket and explicit bind
         let client_fd = task
             .do_socket(
                 AddressFamily::INET,
@@ -4053,7 +3438,6 @@ mod tests {
             SERVER_PORT,
         )));
 
-        // Send from client to server
         let msg = "Hello without connect()";
         task.do_sendto(
             client_fd,
@@ -4063,7 +3447,6 @@ mod tests {
         )
         .expect("failed to sendto");
 
-        // Client implicitly bound to an ephemeral port via sendto
         let SocketAddress::Inet(client_addr) =
             task.do_getsockname(client_fd).expect("getsockname failed")
         else {
@@ -4071,11 +3454,9 @@ mod tests {
         };
         assert_ne!(client_addr.port(), 0);
 
-        // Client connects to server address
         task.do_connect(client_fd, server_addr.clone())
             .expect("failed to connect");
 
-        // Now client can send without specifying addr
         let msg = "Hello with connect()";
         task.do_sendto(client_fd, msg.as_bytes(), SendFlags::empty(), None)
             .expect("failed to sendto");
@@ -4085,8 +3466,6 @@ mod tests {
 
     #[test]
     fn test_tun_tcp_sockopt() {
-        // A host without a usable TUN device is a missing capability, not a shim defect, so the
-        // TUN-backed tests report as skipped there instead of failing (see `init_tun_platform`).
         let Some(task) = init_tun_platform(TUN_DEVICE_NAME) else {
             return;
         };
@@ -4138,7 +3517,6 @@ mod tests {
         )
         .expect("failed to set SO_KEEPALIVE");
 
-        // Verify SO_KEEPALIVE is enabled
         let mut result: u32 = 0;
         let optval_out = UserPtrMut::from_usize((&raw mut result).cast::<u8>() as usize);
         let len = task
@@ -4155,10 +3533,6 @@ mod tests {
 
     #[test]
     fn raw_socket_returns_eperm_instead_of_panicking() {
-        // Regression test: socket(AF_INET, SOCK_RAW, ...) used to unconditionally panic
-        // (todo!()). Real Linux requires CAP_NET_RAW, which this shim's guest (a single, fixed,
-        // unprivileged identity with no capability model) never has -- matching what an
-        // unprivileged real-Linux process (e.g. ping/traceroute without CAP_NET_RAW) sees.
         let task = init_platform(None);
         let err = task
             .do_socket(AddressFamily::INET, SockType::Raw, SockFlags::empty(), 0)
@@ -4168,9 +3542,6 @@ mod tests {
 
     #[test]
     fn so_broadcast_can_be_disabled_after_being_enabled() {
-        // Regression test: setsockopt(SOL_SOCKET, SO_BROADCAST, 0) (disabling it) used to
-        // unconditionally panic (todo!("disable SO_BROADCAST")), even though the assignment right
-        // before the panic already fully updates the (purely software) flag.
         let task = init_platform(None);
         let sockfd = task
             .do_socket(
@@ -4215,12 +3586,6 @@ mod tests {
 
     #[test]
     fn so_keepalive_on_a_udp_socket_is_a_no_op_not_a_panic() {
-        // Regression test: setsockopt(SOL_SOCKET, SO_KEEPALIVE, 1) on a non-TCP socket used to
-        // unconditionally panic (unimplemented!("SO_KEEPALIVE is not supported for non-TCP
-        // sockets")). Real Linux accepts SO_KEEPALIVE on any socket type -- it's a generic
-        // SOL_SOCKET option that's simply a no-op for a connectionless protocol like UDP, not an
-        // error -- so this must succeed, and the software-only flag getsockopt reads back must
-        // reflect the value that was set.
         let task = init_platform(None);
         let sockfd = task
             .do_socket(
@@ -4256,8 +3621,6 @@ mod tests {
     #[ignore = "timeout is 75s"]
     #[test]
     fn test_tun_tcp_so_error_network_unreachable() {
-        // A host without a usable TUN device is a missing capability, not a shim defect, so the
-        // TUN-backed tests report as skipped there instead of failing (see `init_tun_platform`).
         let Some(task) = init_tun_platform(TUN_DEVICE_NAME) else {
             return;
         };
@@ -4265,9 +3628,6 @@ mod tests {
             .do_socket(AddressFamily::INET, SockType::Stream, SockFlags::empty(), 0)
             .expect("failed to create socket");
 
-        // Connect to an off-subnet IP (TEST-NET, 192.0.2.1).
-        // smoltcp does not report errors when route table lookup fails. Instead, it just dicards the packets.
-        // Our current implementation returns `ETIMEDOUT` instead of `ENETUNREACH`.
         let err = task
             .do_connect(
                 sockfd,
@@ -4387,7 +3747,6 @@ mod unix_tests {
             task.do_bind(client_fd, client_addr.clone())
                 .expect("client bind failed");
 
-            // send message from server to client
             let msg1 = "Hello from server";
             let n = task
                 .do_sendto(
@@ -4413,7 +3772,6 @@ mod unix_tests {
             assert_eq!(&buf[..n], b"Hello from server");
             assert_eq!(source, Some(server_addr.clone()));
 
-            // send message from client to server
             let msg2 = "Hello from client";
             let n = task
                 .do_sendto(
@@ -4496,11 +3854,6 @@ mod unix_tests {
 
     #[test]
     fn so_peercred_on_a_connected_unix_stream_socket_reports_real_credentials() {
-        // Regression test: getsockopt(SOL_SOCKET, SO_PEERCRED) on a connected Unix stream
-        // socket used to unconditionally return EOPNOTSUPP ("Not supported"), which is
-        // exactly what real daemons like seatd use to authenticate a connecting client
-        // before servicing it -- seatd's own server-side accept() fails outright without
-        // this. Real Linux returns the peer task's actual (pid, euid, egid) here.
         let task = init_platform(None);
         let addr = "/so_peercred_unix_stream.sock";
         let server_fd = create_unix_server_socket(&task, addr, SockFlags::empty()).unwrap();
@@ -4558,9 +3911,6 @@ mod unix_tests {
 
     #[test]
     fn so_peercred_on_a_socketpair_reports_the_creating_tasks_own_credentials() {
-        // Regression test companion: socketpair(2) sockets are symmetric -- both ends are
-        // created by the same task, so real Linux reports that one task's own credentials
-        // as the peer identity on *both* ends.
         let task = init_platform(None);
         let (sock1, sock2) = task
             .do_socketpair(AddressFamily::UNIX, SockType::Stream, SockFlags::empty(), 0)
@@ -4611,7 +3961,6 @@ mod unix_tests {
         );
         assert!(result.is_ok());
 
-        // close the server socket
         close_socket(&task, server_fd);
 
         let another_client = create_unix_socket(&task, SockType::Stream, SockFlags::empty());
@@ -4628,7 +3977,6 @@ mod unix_tests {
         let server_fd = create_unix_server_socket(&task, addr, SockFlags::empty()).unwrap();
         let client_fd = create_unix_socket(&task, SockType::Stream, SockFlags::empty());
 
-        // remove the sock file
         task.sys_unlinkat(-1, addr, AtFlags::empty()).unwrap();
         let result = task.do_connect(
             client_fd,
@@ -4747,7 +4095,6 @@ mod unix_tests {
             let err = create_unix_server_socket(&task, addr, SockFlags::empty()).unwrap_err();
             assert_eq!(err, Errno::EADDRINUSE);
 
-            // remove the socket file to allow another server to bind to the same address
             task.sys_unlinkat(-1, addr, AtFlags::empty()).unwrap();
             let server2_fd = create_unix_server_socket(&task, addr, SockFlags::NONBLOCK).unwrap();
 
@@ -4758,7 +4105,6 @@ mod unix_tests {
             )
             .unwrap();
 
-            // server one is still alive but cannot accept connections
             let err = task
                 .do_accept(server1_fd, None, SockFlags::empty())
                 .unwrap_err();
@@ -4770,7 +4116,6 @@ mod unix_tests {
             close_socket(&task, conn_fd);
             close_socket(&task, client1_fd);
 
-            // close server one and connect again
             close_socket(&task, server1_fd);
             let client2_fd = create_unix_socket(&task, SockType::Stream, SockFlags::empty());
             task.do_connect(
@@ -4781,7 +4126,6 @@ mod unix_tests {
             close_socket(&task, client2_fd);
             close_socket(&task, server2_fd);
 
-            // still fail after we close the server
             let err = create_unix_server_socket(&task, addr, SockFlags::empty()).unwrap_err();
             assert_eq!(err, Errno::EADDRINUSE);
 
@@ -4840,7 +4184,6 @@ mod unix_tests {
         let sock1 = sv_ptr[0];
         let sock2 = sv_ptr[1];
 
-        // Receive on sock2 (from sock1)
         task.spawn_clone_for_test(move |task| {
             let mut buf = [0u8; 64];
             if is_nonblocking {
@@ -4853,13 +4196,11 @@ mod unix_tests {
         });
 
         std::thread::sleep(core::time::Duration::from_millis(100));
-        // Send from sock1 to sock2
         let msg1 = "Message from sock1";
         task.do_sendto(sock1, msg1.as_bytes(), SendFlags::empty(), None)
             .expect("sendto failed");
 
         task.spawn_clone_for_test(move |task| {
-            // Receive on sock1 (from sock2)
             let mut buf = [0u8; 64];
             if is_nonblocking {
                 ppoll(&task, sock1, Events::IN);
@@ -4871,7 +4212,6 @@ mod unix_tests {
         });
 
         std::thread::sleep(core::time::Duration::from_millis(100));
-        // Send from sock2 to sock1
         let msg2 = "Message from sock2";
         task.do_sendto(sock2, msg2.as_bytes(), SendFlags::empty(), None)
             .expect("sendto failed");
@@ -4881,9 +4221,6 @@ mod unix_tests {
         close_socket(&task, sock2);
     }
 
-    // One `#[test]` per case, not one test that loops: each case builds its own shim, and the
-    // Windows shared kernel arena holds two builds per process (a third panics in
-    // `create_shared_kernel_state`). nextest runs each test in its own process.
     #[test]
     fn test_unix_socketpair_bidirectional_stream() {
         unix_socketpair_bidirectional(SockType::Stream, false);
@@ -4914,11 +4251,6 @@ mod unix_tests {
         unix_socketpair_bidirectional(SockType::SeqPacket, true);
     }
 
-    /// `SOCK_SEQPACKET`'s defining behavior versus `SOCK_STREAM`: two `send()`s never merge into
-    /// one `recv()`. Send two short messages back-to-back (no synchronization between them, so
-    /// both are queued before the reader ever runs -- exactly the shape a naive `SOCK_STREAM`
-    /// implementation would incorrectly concatenate), then confirm two separate `recv()` calls
-    /// are needed, each returning exactly one message's own bytes.
     #[test]
     fn test_unix_seqpacket_preserves_message_boundaries() {
         let task = init_platform(None);
@@ -4962,9 +4294,6 @@ mod unix_tests {
         close_socket(&task, sock2);
     }
 
-    /// A message larger than the reader's buffer is truncated to the buffer size, and the excess
-    /// is discarded rather than left queued for a follow-up read (real `recv(2)` semantics for
-    /// message-boundary-preserving socket types).
     #[test]
     fn test_unix_seqpacket_truncates_oversized_message() {
         let task = init_platform(None);
@@ -4992,7 +4321,6 @@ mod unix_tests {
         assert_eq!(n, 4);
         assert_eq!(&small_buf, b"0123");
 
-        // The rest of "0123456789" must be discarded, not delivered on the next read.
         let mut buf = [0u8; 64];
         let n = task
             .do_recvfrom(sock2, &mut buf, ReceiveFlags::empty(), None)
@@ -5024,9 +4352,7 @@ mod unix_tests {
             .do_recvfrom(sock1, &mut buf, ReceiveFlags::empty(), None)
             .unwrap_err();
         let elapsed = start.elapsed();
-        // Linux returns EAGAIN (not ETIMEDOUT) when SO_RCVTIMEO expires on a blocking recv.
         assert_eq!(err, Errno::EAGAIN);
-        // Allow a small tolerance (5ms) for timing imprecision
         let tolerance = Duration::from_millis(5);
         assert!(
             elapsed + tolerance >= timeout,
@@ -5045,55 +4371,46 @@ mod unix_tests {
         let server_path = "/unix_stream_sockname.sock";
         let server_fd = create_unix_server_socket(&task, server_path, SockFlags::empty()).unwrap();
 
-        // Server socket should have its bound address
         let server_addr = task.do_getsockname(server_fd).unwrap();
         assert_eq!(
             server_addr,
             SocketAddress::Unix(UnixSocketAddr::Path(server_path.to_string()))
         );
 
-        // Create client and connect
         let client_fd = create_unix_socket(&task, SockType::Stream, SockFlags::empty());
 
-        // Before connect, client should have unnamed address
         let client_addr = task.do_getsockname(client_fd).unwrap();
         assert!(matches!(
             client_addr,
             SocketAddress::Unix(UnixSocketAddr::Unnamed)
         ));
 
-        // Connect client to server
         task.do_connect(
             client_fd,
             SocketAddress::Unix(UnixSocketAddr::Path(server_path.to_string())),
         )
         .unwrap();
 
-        // After connect, client's getsockname should still be unnamed
         let client_local_addr = task.do_getsockname(client_fd).unwrap();
         assert!(matches!(
             client_local_addr,
             SocketAddress::Unix(UnixSocketAddr::Unnamed)
         ));
 
-        // Client's getpeername should return server's address
         let client_peer_addr = task.do_getpeername(client_fd).unwrap();
         assert_eq!(
             client_peer_addr,
             SocketAddress::Unix(UnixSocketAddr::Path(server_path.to_string()))
         );
 
-        // Accept connection on server
         let server_conn = task.do_accept(server_fd, None, SockFlags::empty()).unwrap();
 
-        // Server connection's local address should be the server's bound address
         let server_conn_local = task.do_getsockname(server_conn).unwrap();
         assert_eq!(
             server_conn_local,
             SocketAddress::Unix(UnixSocketAddr::Path(server_path.to_string()))
         );
 
-        // Server connection's peer address should be unnamed (client didn't bind)
         let server_conn_peer = task.do_getpeername(server_conn).unwrap();
         assert!(matches!(
             server_conn_peer,
@@ -5109,12 +4426,6 @@ mod unix_tests {
 
     #[test]
     fn test_unix_socket_autobind_does_not_panic_and_assigns_unique_abstract_addrs() {
-        // Regression test: `bind()` called with no address at all (`addrlen ==
-        // sizeof(sa_family_t)`, i.e. `UnixSocketAddr::Unnamed`) used to unconditionally panic
-        // (`todo!("autobind for unnamed unix socket")`). Real Linux auto-assigns an
-        // abstract-namespace address in this case (see `unix(7)`); verify two independent
-        // autobind calls get distinct, non-empty abstract addresses starting with a NUL byte,
-        // matching Linux's format.
         let task = init_platform(None);
         let fd1 = create_unix_socket(&task, SockType::Datagram, SockFlags::empty());
         let fd2 = create_unix_socket(&task, SockType::Datagram, SockFlags::empty());
@@ -5155,7 +4466,6 @@ mod unix_tests {
         let server_fd = create_unix_socket(&task, SockType::Datagram, SockFlags::empty());
         let client_fd = create_unix_socket(&task, SockType::Datagram, SockFlags::empty());
 
-        // Before bind, both should have unnamed addresses
         let server_addr = task.do_getsockname(server_fd).unwrap();
         assert!(matches!(
             server_addr,
@@ -5168,56 +4478,48 @@ mod unix_tests {
             SocketAddress::Unix(UnixSocketAddr::Unnamed)
         ));
 
-        // Bind server
         task.do_bind(
             server_fd,
             SocketAddress::Unix(UnixSocketAddr::Path(server_path.to_string())),
         )
         .unwrap();
 
-        // After bind, server should have its bound address
         let server_local = task.do_getsockname(server_fd).unwrap();
         assert_eq!(
             server_local,
             SocketAddress::Unix(UnixSocketAddr::Path(server_path.to_string()))
         );
 
-        // Bind client
         task.do_bind(
             client_fd,
             SocketAddress::Unix(UnixSocketAddr::Path(client_path.to_string())),
         )
         .unwrap();
 
-        // After bind, client should have its bound address
         let client_local = task.do_getsockname(client_fd).unwrap();
         assert_eq!(
             client_local,
             SocketAddress::Unix(UnixSocketAddr::Path(client_path.to_string()))
         );
 
-        // Connect client to server
         task.do_connect(
             client_fd,
             SocketAddress::Unix(UnixSocketAddr::Path(server_path.to_string())),
         )
         .unwrap();
 
-        // After connect, getsockname should still return client's bound address
         let client_local_after_connect = task.do_getsockname(client_fd).unwrap();
         assert_eq!(
             client_local_after_connect,
             SocketAddress::Unix(UnixSocketAddr::Path(client_path.to_string()))
         );
 
-        // getpeername should return server's address
         let client_peer = task.do_getpeername(client_fd).unwrap();
         assert_eq!(
             client_peer,
             SocketAddress::Unix(UnixSocketAddr::Path(server_path.to_string()))
         );
 
-        // Server hasn't connected, so getpeername should fail with ENOTCONN
         let server_peer_result = task.do_getpeername(server_fd);
         assert_eq!(server_peer_result.unwrap_err(), Errno::ENOTCONN);
 
@@ -5229,15 +4531,6 @@ mod unix_tests {
             .unwrap();
     }
 
-    /// Regression test: a Unix-domain `sockaddr_un` with `sun_path` sized EXACTLY to
-    /// `offsetof(sockaddr_un, sun_path) + strlen(path)` -- no trailing NUL byte anywhere in the
-    /// address bytes at all -- used to fail with a spurious `EINVAL` (`read_sockaddr_from_user`
-    /// used `CStr::from_bytes_until_nul`, which requires a NUL to be present). This is a real,
-    /// legal `bind()`/`connect()` form real Linux's kernel accepts (`unix(7)`: `sun_path` need not
-    /// be NUL-terminated when `addrlen` is sized exactly) -- confirmed live: real `dbus-daemon
-    /// --session` binds its listening socket exactly this way (e.g. `/tmp/dbus-xK0Y6NnEUG`, 20 raw
-    /// bytes, zero NULs), blocking any D-Bus-using guest program (`xfce4-session` and the rest of a
-    /// real XFCE desktop among them) from starting.
     #[test]
     fn read_sockaddr_from_user_accepts_unix_path_with_no_nul_terminator() {
         let path = b"/tmp/dbus-xK0Y6NnEUG";
@@ -5263,10 +4556,6 @@ mod unix_tests {
         );
     }
 
-    /// A `sun_path` shorter than its buffer, NUL-padded (the OTHER legal real-Linux form -- most
-    /// C code that fills a fixed-size `struct sockaddr_un` and passes `sizeof(sockaddr_un)` as
-    /// `addrlen` produces exactly this shape) must still resolve to just the pre-NUL prefix, not
-    /// the NUL byte(s) or anything after them.
     #[test]
     fn read_sockaddr_from_user_stops_unix_path_at_first_nul_when_padded() {
         let path = b"/tmp/short\0\0\0\0\0\0\0\0\0\0";

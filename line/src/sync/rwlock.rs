@@ -1,43 +1,16 @@
-// Copyright (c) The Rust Project Contributors & Microsoft Corporation.
-// Licensed under the MIT license.
-// See ./mod.rs for more details for modifications from the original Rust source for this file.
-
-//! A reader-writer lock
-//!
-//! This type of lock allows a number of readers or at most one writer at any point in time. The
-//! write portion of this lock typically allows modification of the underlying data (exclusive
-//! access) and the read portion of this lock typically allows for read-only access (shared access).
-
 use core::cell::UnsafeCell;
 use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 
 use crate::platform::{RawMutex, UnblockedOrTimedOut};
 
-/// How long a blocked lock waiter sleeps before checking whether the write holder is still alive.
 const RECOVERY_INTERVAL: core::time::Duration = core::time::Duration::from_secs(2);
-
-#[cfg(feature = "lock_tracing")]
-use crate::sync::lock_tracing::{LockType, LockedWitness};
 
 use super::RawSyncPrimitivesProvider;
 
 struct RawRwLock<Platform: RawSyncPrimitivesProvider> {
-    // The state consists of a 30-bit reader counter, a 'readers waiting' flag, and a 'writers waiting' flag.
-    // Bits 0..30:
-    //   0: Unlocked
-    //   1..=0x3FFF_FFFE: Locked by N readers
-    //   0x3FFF_FFFF: Write locked
-    // Bit 30: Readers are waiting on this futex.
-    // Bit 31: Writers are waiting on the writer_notify futex.
     state: Platform::RawMutex,
-    // The 'condition variable' to notify writers through.
-    // Incremented on every signal.
     writer_notify: Platform::RawMutex,
-    // Token (see `fs::ident::thread_token`) of the thread that write-locked this lock; 0 when
-    // unlocked or unknown. Lets a waiter recover the lock if that thread died holding it.
     writer_owner: core::sync::atomic::AtomicU32,
-    // Tokens of up to `READER_SLOTS` threads holding a read lock (0 = free slot); readers beyond
-    // that are simply not tracked. Same purpose as `writer_owner`, for readers that died.
     reader_owners: [core::sync::atomic::AtomicU32; READER_SLOTS],
 }
 
@@ -72,12 +45,6 @@ fn has_writers_waiting(state: u32) -> bool {
 
 #[inline]
 fn is_read_lockable(state: u32) -> bool {
-    // This also returns false if the counter could overflow if we tried to read lock it.
-    //
-    // We don't allow read-locking if there's readers waiting, even if the lock is unlocked
-    // and there's no writers waiting. The only situation when this happens is after unlocking,
-    // at which point the unlocking thread might be waking up writers, which have priority over readers.
-    // The unlocking thread will clear the readers waiting bit and wake up readers, if necessary.
     state & MASK < MAX_READERS && !has_readers_waiting(state) && !has_writers_waiting(state)
 }
 
@@ -144,11 +111,9 @@ impl<Platform: RawSyncPrimitivesProvider> RawRwLock<Platform> {
                 }
             }
         }
-        // SAFETY: forwarded.
         unsafe { self.read_unlock_raw() };
     }
 
-    /// Releases, on behalf of threads that no longer exist, the read locks they held.
     #[cold]
     fn recover_dead_readers(&self) {
         for slot in &self.reader_owners {
@@ -157,7 +122,6 @@ impl<Platform: RawSyncPrimitivesProvider> RawRwLock<Platform> {
                 && !crate::fs::ident::thread_token_alive(token)
                 && slot.compare_exchange(token, 0, Relaxed, Relaxed).is_ok()
             {
-                // SAFETY: the dead thread's read lock will never be released by anyone else.
                 unsafe { self.read_unlock_raw() };
             }
         }
@@ -171,11 +135,8 @@ impl<Platform: RawSyncPrimitivesProvider> RawRwLock<Platform> {
             .fetch_sub(READ_LOCKED, Release)
             - READ_LOCKED;
 
-        // It's impossible for a reader to be waiting on a read-locked RwLock,
-        // except if there is also a writer waiting.
         debug_assert!(!has_readers_waiting(state) || has_writers_waiting(state));
 
-        // Wake up a writer if we were the last reader and there's a writer waiting.
         if is_unlocked(state) && has_writers_waiting(state) {
             self.wake_writer_or_readers(state);
         }
@@ -186,7 +147,6 @@ impl<Platform: RawSyncPrimitivesProvider> RawRwLock<Platform> {
         let mut state = self.spin_read();
 
         loop {
-            // If we can lock it, lock it.
             if is_read_lockable(state) {
                 match self.state.underlying_atomic().compare_exchange_weak(
                     state,
@@ -194,7 +154,7 @@ impl<Platform: RawSyncPrimitivesProvider> RawRwLock<Platform> {
                     Acquire,
                     Relaxed,
                 ) {
-                    Ok(_) => return, // Locked!
+                    Ok(_) => return,
                     Err(s) => {
                         state = s;
                         continue;
@@ -202,13 +162,11 @@ impl<Platform: RawSyncPrimitivesProvider> RawRwLock<Platform> {
                 }
             }
 
-            // Check for overflow.
             assert!(
                 !has_reached_max_readers(state),
                 "too many active read locks on RwLock"
             );
 
-            // Make sure the readers waiting bit is set before we go to sleep.
             if !has_readers_waiting(state)
                 && let Err(s) = self.state.underlying_atomic().compare_exchange(
                     state,
@@ -221,8 +179,6 @@ impl<Platform: RawSyncPrimitivesProvider> RawRwLock<Platform> {
                 continue;
             }
 
-            // Wait for the state to change.
-            // ignore the error code as it is non-interruptible
             if let Ok(UnblockedOrTimedOut::TimedOut) = self
                 .state
                 .block_or_timeout(state | READERS_WAITING, RECOVERY_INTERVAL)
@@ -230,7 +186,6 @@ impl<Platform: RawSyncPrimitivesProvider> RawRwLock<Platform> {
                 self.recover_dead_writer();
             }
 
-            // Spin again after waking up.
             state = self.spin_read();
         }
     }
@@ -256,9 +211,6 @@ impl<Platform: RawSyncPrimitivesProvider> RawRwLock<Platform> {
             .store(crate::fs::ident::thread_token(), Relaxed);
     }
 
-    /// Called by a waiter that has been blocked for a while: if the lock is write-held by a thread
-    /// that no longer exists (its process was killed or aborted mid-hold, and this lock lives in
-    /// memory shared across processes), release it on that thread's behalf.
     #[cold]
     fn recover_dead_writer(&self) {
         self.recover_dead_readers();
@@ -275,7 +227,6 @@ impl<Platform: RawSyncPrimitivesProvider> RawRwLock<Platform> {
             .compare_exchange(owner, 0, Relaxed, Relaxed)
             .is_ok()
         {
-            // SAFETY: the write lock is held by a dead thread, so nobody will release it.
             unsafe { self.write_unlock_raw() };
         }
     }
@@ -296,7 +247,6 @@ impl<Platform: RawSyncPrimitivesProvider> RawRwLock<Platform> {
     #[inline]
     unsafe fn write_unlock(&self) {
         self.writer_owner.store(0, Relaxed);
-        // SAFETY: forwarded.
         unsafe { self.write_unlock_raw() };
     }
 
@@ -322,7 +272,6 @@ impl<Platform: RawSyncPrimitivesProvider> RawRwLock<Platform> {
         let mut other_writers_waiting = 0;
 
         loop {
-            // If it's unlocked, we try to lock it.
             if is_unlocked(state) {
                 match self.state.underlying_atomic().compare_exchange_weak(
                     state,
@@ -330,7 +279,7 @@ impl<Platform: RawSyncPrimitivesProvider> RawRwLock<Platform> {
                     Acquire,
                     Relaxed,
                 ) {
-                    Ok(_) => return, // Locked!
+                    Ok(_) => return,
                     Err(s) => {
                         state = s;
                         continue;
@@ -338,7 +287,6 @@ impl<Platform: RawSyncPrimitivesProvider> RawRwLock<Platform> {
                 }
             }
 
-            // Set the waiting bit indicating that we're waiting on it.
             if !has_writers_waiting(state)
                 && let Err(s) = self.state.underlying_atomic().compare_exchange(
                     state,
@@ -351,52 +299,29 @@ impl<Platform: RawSyncPrimitivesProvider> RawRwLock<Platform> {
                 continue;
             }
 
-            // Other writers might be waiting now too, so we should make sure
-            // we keep that bit on once we manage lock it.
             other_writers_waiting = WRITERS_WAITING;
 
-            // Examine the notification counter before we check if `state` has changed,
-            // to make sure we don't miss any notifications.
             let seq = self.writer_notify.underlying_atomic().load(Acquire);
 
-            // Don't go to sleep if the lock has become available,
-            // or if the writers waiting bit is no longer set.
             state = self.state.underlying_atomic().load(Relaxed);
             if is_unlocked(state) || !has_writers_waiting(state) {
                 continue;
             }
 
-            // Wait for the state to change.
-            // ignore the error code as it is non-interruptible
             if let Ok(UnblockedOrTimedOut::TimedOut) =
                 self.writer_notify.block_or_timeout(seq, RECOVERY_INTERVAL)
             {
                 self.recover_dead_writer();
             }
 
-            // Spin again after waking up.
             state = self.spin_write();
         }
     }
 
-    /// Wake up waiting threads after unlocking.
-    ///
-    /// If both are waiting, this will wake up only one writer, but will fall
-    /// back to waking up readers if there was no writer to wake up.
     #[cold]
     fn wake_writer_or_readers(&self, mut state: u32) {
         assert!(is_unlocked(state));
 
-        // The readers waiting bit might be turned on at any point now,
-        // since readers will block when there's anything waiting.
-        // Writers will just lock the lock though, regardless of the waiting bits,
-        // so we don't have to worry about the writer waiting bit.
-        //
-        // If the lock gets locked in the meantime, we don't have to do
-        // anything, because then the thread that locked the lock will take
-        // care of waking up waiters when it unlocks.
-
-        // If only writers are waiting, wake one of them up.
         if state == WRITERS_WAITING {
             match self
                 .state
@@ -408,14 +333,11 @@ impl<Platform: RawSyncPrimitivesProvider> RawRwLock<Platform> {
                     return;
                 }
                 Err(s) => {
-                    // Maybe some readers are now waiting too. So, continue to the next `if`.
                     state = s;
                 }
             }
         }
 
-        // If both writers and readers are waiting, leave the readers waiting
-        // and only wake up one writer.
         if state == READERS_WAITING + WRITERS_WAITING {
             if self
                 .state
@@ -423,18 +345,14 @@ impl<Platform: RawSyncPrimitivesProvider> RawRwLock<Platform> {
                 .compare_exchange(state, READERS_WAITING, Relaxed, Relaxed)
                 .is_err()
             {
-                // The lock got locked. Not our problem anymore.
                 return;
             }
             if self.wake_writer() {
                 return;
             }
-            // No writers were actually blocked on futex_wait, so we continue
-            // to wake up readers instead, since we can't be sure if we notified a writer.
             state = READERS_WAITING;
         }
 
-        // If readers are waiting, wake them all up.
         if state == READERS_WAITING
             && self
                 .state
@@ -446,24 +364,14 @@ impl<Platform: RawSyncPrimitivesProvider> RawRwLock<Platform> {
         }
     }
 
-    /// This wakes one writer and returns true if we woke up a writer that was
-    /// blocked on futex_wait.
-    ///
-    /// If this returns false, it might still be the case that we notified a
-    /// writer that was about to go to sleep.
     fn wake_writer(&self) -> bool {
         self.writer_notify.underlying_atomic().fetch_add(1, Release);
         self.writer_notify.wake_one()
-        // Note that FreeBSD and DragonFlyBSD don't tell us whether they woke
-        // up any threads or not, and always return `false` here. That still
-        // results in correct behaviour: it just means readers get woken up as
-        // well in case both readers and writers were waiting.
     }
 
-    /// Spin for a while, but stop directly at the given condition.
     #[inline]
     fn spin_until(&self, f: impl Fn(u32) -> bool) -> u32 {
-        let mut spin = 100; // Chosen by fair dice roll.
+        let mut spin = 100;
         loop {
             let state = self.state.underlying_atomic().load(Relaxed);
             if f(state) || spin == 0 {
@@ -476,57 +384,38 @@ impl<Platform: RawSyncPrimitivesProvider> RawRwLock<Platform> {
 
     #[inline]
     fn spin_write(&self) -> u32 {
-        // Stop spinning when it's unlocked or when there's waiting writers, to keep things somewhat fair.
         self.spin_until(|state| is_unlocked(state) || has_writers_waiting(state))
     }
 
     #[inline]
     fn spin_read(&self) -> u32 {
-        // Stop spinning when it's unlocked or read locked, or when there's waiting threads.
         self.spin_until(|state| {
             !is_write_locked(state) || has_readers_waiting(state) || has_writers_waiting(state)
         })
     }
 }
 
-/// A reader-writer lock useful for protecting shared data, roughly analogous to Rust's
-/// [`std::sync::RwLock`](https://doc.rust-lang.org/std/sync/struct.RwLock.html).
-///
-/// A notable difference from Rust's `std` is that this `RwLock` does not maintain any poisoning
-/// information.
 pub struct RwLock<Platform: RawSyncPrimitivesProvider, T: ?Sized> {
     raw: RawRwLock<Platform>,
-    /// Creation location and registration state for lock tracing.
-    #[cfg(feature = "lock_tracing")]
-    creation: super::lock_tracing::Creation,
-    // NOTE: `data` must be the last field because T may be ?Sized
     data: UnsafeCell<T>,
 }
 
 pub struct RwLockReadGuard<'a, Platform: RawSyncPrimitivesProvider, T> {
     rwlock: &'a RwLock<Platform, T>,
-    #[cfg(feature = "lock_tracing")]
-    locked_witness: Option<LockedWitness>,
 }
 
 pub struct MappedRwLockReadGuard<'a, Platform: RawSyncPrimitivesProvider, T> {
     data: core::ptr::NonNull<T>,
     raw_lock: &'a RawRwLock<Platform>,
-    #[cfg(feature = "lock_tracing")]
-    locked_witness: Option<LockedWitness>,
 }
 
 pub struct RwLockWriteGuard<'a, Platform: RawSyncPrimitivesProvider, T> {
     rwlock: &'a RwLock<Platform, T>,
-    #[cfg(feature = "lock_tracing")]
-    locked_witness: Option<LockedWitness>,
 }
 
 pub struct MappedRwLockWriteGuard<'a, Platform: RawSyncPrimitivesProvider, T> {
     data: core::ptr::NonNull<T>,
     raw_lock: &'a RawRwLock<Platform>,
-    #[cfg(feature = "lock_tracing")]
-    locked_witness: Option<LockedWitness>,
 }
 
 impl<Platform: RawSyncPrimitivesProvider, T> core::ops::Deref for RwLockReadGuard<'_, Platform, T> {
@@ -539,11 +428,6 @@ impl<Platform: RawSyncPrimitivesProvider, T> core::ops::Deref for RwLockReadGuar
 
 impl<Platform: RawSyncPrimitivesProvider, T> Drop for RwLockReadGuard<'_, Platform, T> {
     fn drop(&mut self) {
-        #[cfg(feature = "lock_tracing")]
-        if let Some(witness) = &mut self.locked_witness {
-            witness.mark_unlock();
-        }
-
         unsafe {
             self.rwlock.raw.read_unlock();
         }
@@ -570,11 +454,6 @@ impl<Platform: RawSyncPrimitivesProvider, T> core::ops::DerefMut
 
 impl<Platform: RawSyncPrimitivesProvider, T> Drop for RwLockWriteGuard<'_, Platform, T> {
     fn drop(&mut self) {
-        #[cfg(feature = "lock_tracing")]
-        if let Some(witness) = &mut self.locked_witness {
-            witness.mark_unlock();
-        }
-
         unsafe {
             self.rwlock.raw.write_unlock();
         }
@@ -593,10 +472,6 @@ impl<Platform: RawSyncPrimitivesProvider, T> core::ops::Deref
 
 impl<Platform: RawSyncPrimitivesProvider, T> Drop for MappedRwLockReadGuard<'_, Platform, T> {
     fn drop(&mut self) {
-        #[cfg(feature = "lock_tracing")]
-        if let Some(witness) = &mut self.locked_witness {
-            witness.mark_unlock();
-        }
         unsafe {
             self.raw_lock.read_unlock();
         }
@@ -623,11 +498,6 @@ impl<Platform: RawSyncPrimitivesProvider, T> core::ops::DerefMut
 
 impl<Platform: RawSyncPrimitivesProvider, T> Drop for MappedRwLockWriteGuard<'_, Platform, T> {
     fn drop(&mut self) {
-        #[cfg(feature = "lock_tracing")]
-        if let Some(witness) = &mut self.locked_witness {
-            witness.mark_unlock();
-        }
-
         unsafe {
             self.raw_lock.write_unlock();
         }
@@ -635,78 +505,42 @@ impl<Platform: RawSyncPrimitivesProvider, T> Drop for MappedRwLockWriteGuard<'_,
 }
 
 impl<'a, Platform: RawSyncPrimitivesProvider, T> RwLockReadGuard<'a, Platform, T> {
-    /// Makes a `MappedRwLockReadGuard` for a component of the borrowed data, e.g. an enum variant.
-    ///
-    /// The `RwLock` is already locked for reading, so this cannot fail.
-    ///
-    /// This is an associated function that needs to be used as `RwLockReadGuard::map(...)`. A
-    /// method would interfere with methods of the same name on the contents of the `RwLockReadGuard`
-    /// used through `Deref`.
     pub fn map<U, F: FnOnce(&T) -> &U>(orig: Self, f: F) -> MappedRwLockReadGuard<'a, Platform, U> {
         let data_t: *mut T = orig.rwlock.data.get();
         let data_t: *const T = data_t;
-        // SAFETY: We are holding a read-lock to the underlying T, thus it is safe to dereference
-        // here. The reference to U has the same lifetime as that to T, and the lock will continue
-        // to be held to the right duration.
         let data_u: &U = f(unsafe { &*data_t });
         let data = core::ptr::NonNull::from(data_u);
-        #[cfg_attr(not(feature = "lock_tracing"), expect(unused_mut))]
-        let mut orig = core::mem::ManuallyDrop::new(orig);
+
+        let orig = core::mem::ManuallyDrop::new(orig);
         MappedRwLockReadGuard {
             data,
             raw_lock: &orig.rwlock.raw,
-            #[cfg(feature = "lock_tracing")]
-            locked_witness: unsafe {
-                orig.locked_witness
-                    .as_mut()
-                    .map(|w| w.reborrow_for_mapped_guard())
-            },
         }
     }
 }
 
 impl<'a, Platform: RawSyncPrimitivesProvider, T> RwLockWriteGuard<'a, Platform, T> {
-    /// Makes a `MappedRwLockWriteGuard` for a component of the borrowed data, e.g. an enum variant.
-    ///
-    /// The `RwLock` is already locked for writing, so this cannot fail.
-    ///
-    /// This is an associated function that needs to be used as `RwLockWriteGuard::map(...)`. A
-    /// method would interfere with methods of the same name on the contents of the `RwLockWriteGuard`
-    /// used through `Deref`/`DerefMut`.
     pub fn map<U, F: FnOnce(&mut T) -> &mut U>(
         orig: Self,
         f: F,
     ) -> MappedRwLockWriteGuard<'a, Platform, U> {
         let data_t: *mut T = orig.rwlock.data.get();
-        // SAFETY: We are holding a write-lock to the underlying T, thus it is safe to dereference
-        // here. The reference to U has the same lifetime as that to T, and the lock will continue
-        // to be held to the right duration.
         let data_u: &mut U = f(unsafe { &mut *data_t });
         let data = core::ptr::NonNull::from(data_u);
-        #[cfg_attr(not(feature = "lock_tracing"), expect(unused_mut))]
-        let mut orig = core::mem::ManuallyDrop::new(orig);
+
+        let orig = core::mem::ManuallyDrop::new(orig);
         MappedRwLockWriteGuard {
             data,
             raw_lock: &orig.rwlock.raw,
-            #[cfg(feature = "lock_tracing")]
-            locked_witness: unsafe {
-                orig.locked_witness
-                    .as_mut()
-                    .map(|w| w.reborrow_for_mapped_guard())
-            },
         }
     }
 }
 
 impl<Platform: RawSyncPrimitivesProvider, T> RwLock<Platform, T> {
-    /// Returns a new reader/writer lock wrapping the given value.
     #[inline]
-    #[cfg_attr(feature = "lock_tracing", track_caller)]
     pub const fn new(val: T) -> Self {
         Self {
             raw: RawRwLock::new(),
-            #[cfg(feature = "lock_tracing")]
-            creation: super::lock_tracing::Creation::new(),
             data: UnsafeCell::new(val),
         }
     }
@@ -716,137 +550,49 @@ impl<Platform: RawSyncPrimitivesProvider, T> RwLock<Platform, T> {
     #[inline]
     #[track_caller]
     pub fn read(&self) -> RwLockReadGuard<'_, Platform, T> {
-        #[cfg(feature = "lock_tracing")]
-        self.creation
-            .ensure_registered(LockType::RwLock, || &raw const self.raw.state);
-
-        #[cfg(feature = "lock_tracing")]
-        let attempt = super::lock_tracing::LockTracker::begin_lock_attempt(
-            LockType::RwLockRead,
-            &raw const self.raw.state,
-        );
         self.raw.read();
         self.raw.note_reader();
-        RwLockReadGuard {
-            rwlock: self,
-            #[cfg(feature = "lock_tracing")]
-            locked_witness: attempt.map(super::lock_tracing::LockTracker::mark_lock),
-        }
+        RwLockReadGuard { rwlock: self }
     }
 
     #[inline]
     #[track_caller]
     pub fn write(&self) -> RwLockWriteGuard<'_, Platform, T> {
-        #[cfg(feature = "lock_tracing")]
-        self.creation
-            .ensure_registered(LockType::RwLock, || &raw const self.raw.state);
-
-        #[cfg(feature = "lock_tracing")]
-        let attempt = super::lock_tracing::LockTracker::begin_lock_attempt(
-            LockType::RwLockWrite,
-            &raw const self.raw.state,
-        );
         self.raw.write();
-        RwLockWriteGuard {
-            rwlock: self,
-            #[cfg(feature = "lock_tracing")]
-            locked_witness: attempt.map(super::lock_tracing::LockTracker::mark_lock),
-        }
+        RwLockWriteGuard { rwlock: self }
     }
 
-    /// Takes a read lock only if that can be done without waiting; `None` when a writer holds
-    /// (or is queued for) the lock.
     #[inline]
     #[track_caller]
     pub fn try_read(&self) -> Option<RwLockReadGuard<'_, Platform, T>> {
-        #[cfg(feature = "lock_tracing")]
-        self.creation
-            .ensure_registered(LockType::RwLock, || &raw const self.raw.state);
         if !self.raw.try_read() {
             return None;
         }
         self.raw.note_reader();
-        Some(RwLockReadGuard {
-            rwlock: self,
-            #[cfg(feature = "lock_tracing")]
-            locked_witness: None,
-        })
+        Some(RwLockReadGuard { rwlock: self })
     }
 
-    /// Takes the write lock only if that can be done without waiting.
     #[inline]
     #[track_caller]
     pub fn try_write(&self) -> Option<RwLockWriteGuard<'_, Platform, T>> {
-        #[cfg(feature = "lock_tracing")]
-        self.creation
-            .ensure_registered(LockType::RwLock, || &raw const self.raw.state);
         if !self.raw.try_write() {
             return None;
         }
-        Some(RwLockWriteGuard {
-            rwlock: self,
-            #[cfg(feature = "lock_tracing")]
-            locked_witness: None,
-        })
+        Some(RwLockWriteGuard { rwlock: self })
     }
 
-    /// Consumes this `RwLock`, returning the underlying data.
-    ///
-    /// Since this function consumes `self`, it is guaranteed that no other thread has borrowed it
-    /// or has unreleased locks.
     #[inline]
-    #[cfg(not(feature = "lock_tracing"))]
     pub fn into_inner(self) -> T {
         self.data.into_inner()
     }
 
-    /// Consumes this `RwLock`, returning the underlying data.
-    ///
-    /// Since this function consumes `self`, it is guaranteed that no other thread has borrowed it
-    /// or has unreleased locks.
-    #[inline]
-    #[cfg(feature = "lock_tracing")]
-    pub fn into_inner(mut self) -> T {
-        // Record destruction event before consuming self, since Drop won't run
-        // after we use ManuallyDrop.
-        self.creation
-            .record_destruction_if_registered(LockType::RwLock, &raw const self.raw.state);
-
-        // Prevent Drop from running since we've manually recorded destruction.
-        // ManuallyDrop is required because RwLock has a Drop impl when lock_tracing
-        // is enabled, and Rust won't let us move `self.data` out of a type with Drop.
-        let this = core::mem::ManuallyDrop::new(self);
-
-        // SAFETY: We're consuming self and have prevented Drop from running,
-        // so it's safe to read and move out of the data field.
-        unsafe { core::ptr::read(&raw const this.data).into_inner() }
-    }
-
-    /// Returns a mutable reference to the underlying data.
-    ///
-    /// Since this function borrows `self` mutably, it is guaranteed that no other thread has
-    /// borrowed it, or has unreleased locks. Thus, no actual locking needs to take place---the
-    /// mutable borrow statically guarantees exclusivity.
     #[inline]
     pub fn get_mut(&mut self) -> &mut T {
         self.data.get_mut()
     }
 }
 
-#[cfg(feature = "lock_tracing")]
-impl<Platform: RawSyncPrimitivesProvider, T: ?Sized> Drop for RwLock<Platform, T> {
-    fn drop(&mut self) {
-        self.creation
-            .record_destruction_if_registered(LockType::RwLock, &raw const self.raw.state);
-    }
-}
-
-// SAFETY: `RwLock<T>` inherits `Send` from `T`.
 unsafe impl<Platform: RawSyncPrimitivesProvider, T: Send> Send for RwLock<Platform, T> {}
-// SAFETY: `RwLock<T>` is `Sync` when `T` is `Send+Sync`. Note that this is a
-// different bound from `Mutex<T>`--the `Send` bound is still necessary since a
-// writer can transfer `T` between threads, but the `Sync` bound is necessary,
-// too, since readers on multiple threads can share `T` simultaneously.
 unsafe impl<Platform: RawSyncPrimitivesProvider, T: Send + Sync> Sync for RwLock<Platform, T> {}
 
 #[cfg(test)]
@@ -868,7 +614,6 @@ mod tests {
         static ID: Cell<usize> = Cell::new(NEXT.fetch_add(1, Ordering::Relaxed));
     }
 
-    /// A write holder that vanished without releasing must not wedge the lock forever.
     #[test]
     fn write_lock_is_recovered_from_a_dead_holder() {
         crate::fs::ident::set_thread_id_fn(|| ID.with(Cell::get));
@@ -890,7 +635,6 @@ mod tests {
         assert_eq!(*lock.read(), 8);
     }
 
-    /// A read holder that vanished must not block writers forever.
     #[test]
     fn read_lock_is_recovered_from_a_dead_holder() {
         crate::fs::ident::set_thread_id_fn(|| ID.with(Cell::get));
@@ -910,7 +654,6 @@ mod tests {
         assert_eq!(*lock.read(), 2);
     }
 
-    /// A live holder is never stolen from.
     #[test]
     fn write_lock_is_not_recovered_from_a_live_holder() {
         crate::fs::ident::set_thread_id_fn(|| ID.with(Cell::get));

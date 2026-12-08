@@ -28,7 +28,6 @@ line_util_log = { version = "0.1.0", path = "../line_util_log", features = ["bac
 libc = "0.2.177"
 tempfile = "3"
 
-# The unit tests run against the Windows userland platform, the only platform left.
 [target.'cfg(target_os = "windows")'.dev-dependencies]
 line_platform_windows_userland = { path = "../line_platform_windows_userland/", version = "0.1.0" }
 

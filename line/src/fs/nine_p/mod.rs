@@ -1,13 +1,3 @@
-// Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
-
-//! A network file system, using the 9P2000.L protocol
-//!
-//! This module provides a [`FileSystem`] implementation that accesses files over a 9P2000.L
-//! network connection. The 9P protocol is a simple, message-based protocol originally designed
-//! for Plan 9 from Bell Labs. 9P2000.L is a Linux-specific variant that provides better
-//! compatibility with POSIX semantics.
-
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -34,7 +24,6 @@ pub mod transport;
 
 const DEVICE_ID: usize = u32::from_le_bytes(*b"NINE") as usize;
 
-// Common POSIX error codes used when converting remote errors to specific FS error types.
 const EPERM: u32 = 1;
 const ENOENT: u32 = 2;
 const EACCES: u32 = 13;
@@ -49,7 +38,6 @@ const ENOSYS: u32 = 38;
 const ENOTEMPTY: u32 = 39;
 const EOPNOTSUPP: u32 = 95;
 
-/// Error type for 9P operations
 #[derive(Debug, Error)]
 pub enum Error {
     #[error("I/O error")]
@@ -61,7 +49,6 @@ pub enum Error {
     #[error("Invalid pathname")]
     InvalidPathname,
 
-    /// Error reported by the 9P server, carrying the raw errno
     #[error("Remote error (errno={0})")]
     Remote(u32),
 }
@@ -290,31 +277,20 @@ impl From<Rlerror> for Error {
     }
 }
 
-/// A backing implementation for [`FileSystem`](super::FileSystem) using a 9P2000.L-based network
-/// file system: every file operation is translated into a 9P message sent to the server.
 pub struct FileSystem<
     Platform: sync::RawSyncPrimitivesProvider,
     T: transport::Read + transport::Write,
 > {
-    /// Reference to the Line instance
     line: Line<Platform>,
-    /// 9P client for protocol operations
     client: client::Client<Platform, T>,
-    /// Root (attached to the root of the remote filesystem)
     root: (fcall::Qid, client::Fid<Platform>, String),
-    // cwd invariant: always ends with a `/`
     current_working_dir: String,
-    /// Whether `unlinkat` is supported by the server
     unlinkat_supported: AtomicBool,
 }
 
 impl<Platform: sync::RawSyncPrimitivesProvider, T: transport::Read + transport::Write>
     FileSystem<Platform, T>
 {
-    /// Construct a new `FileSystem`: negotiates the 9P version over `transport` with `msize` as
-    /// the maximum message size, then attaches as `username` at `path` (typically the remote
-    /// root), erroring if either step fails. Expected to be constructed once per platform, with
-    /// the resulting handle shared across all usage.
     pub fn new(
         line: &Line<Platform>,
         transport: T,
@@ -334,30 +310,22 @@ impl<Platform: sync::RawSyncPrimitivesProvider, T: transport::Read + transport::
         })
     }
 
-    /// Gives the absolute path for `path`, resolving any `.` or `..`s, and making sure to account
-    /// for any relative paths from current working directory.
-    ///
-    /// Note: does NOT account for symlinks.
     fn absolute_path(&self, path: impl crate::path::Arg) -> Result<String, PathError> {
         assert!(self.current_working_dir.ends_with('/'));
         let path = path.as_rust_str()?;
         if path.starts_with('/') {
-            // Absolute path
             Ok(path.normalized()?)
         } else {
-            // Relative path
             Ok((self.current_working_dir.clone() + path.as_rust_str()?).normalized()?)
         }
     }
 
-    /// Walk to a path and return the fid
     fn walk_to(&self, path: &str) -> Result<client::Fid<Platform>, Error> {
         let components: Vec<&str> = path
             .normalized_components()
             .map_err(|_| Error::InvalidPathname)?
             .collect();
         if components.is_empty() {
-            // Clone the root fid
             self.client.clone_fid(&self.root.1)
         } else {
             let (_, fid) = self.client.walk(&self.root.1, &components)?;
@@ -365,7 +333,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider, T: transport::Read + transport::
         }
     }
 
-    /// Walk to the parent of a path and return the parent fid and the name of the final component
     fn walk_to_parent<'a>(&self, path: &'a str) -> Result<(client::Fid<Platform>, &'a str), Error> {
         let components: Vec<&str> = path
             .normalized_components()
@@ -387,17 +354,14 @@ impl<Platform: sync::RawSyncPrimitivesProvider, T: transport::Read + transport::
         }
     }
 
-    /// Convert FileSystem OFlags to 9P LOpenFlags
     fn oflags_to_lopen(flags: super::OFlags) -> fcall::LOpenFlags {
         let mut lflags = fcall::LOpenFlags::empty();
 
-        // Access mode (RDONLY is 0, so we only check for WRONLY and RDWR)
         if flags.contains(super::OFlags::RDWR) {
             lflags |= fcall::LOpenFlags::O_RDWR;
         } else if flags.contains(super::OFlags::WRONLY) {
             lflags |= fcall::LOpenFlags::O_WRONLY;
         }
-        // RDONLY is implicit if neither WRONLY nor RDWR
 
         if flags.contains(super::OFlags::CREAT) {
             lflags |= fcall::LOpenFlags::O_CREAT;
@@ -436,10 +400,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider, T: transport::Read + transport::
         lflags
     }
 
-    /// Convert a 9P wire `Time` (seconds + nanoseconds since the Unix epoch, both unsigned) into
-    /// a [`Timestamp`], saturating rather than erroring on values that don't fit (a raw wire
-    /// timestamp is untrusted input from the server; saturating is preferable to failing an
-    /// entire `stat`/`getattr` call over a single out-of-range timestamp field).
     fn time_to_timestamp(time: fcall::Time) -> Timestamp {
         Timestamp {
             sec: i64::try_from(time.sec).unwrap_or(i64::MAX),
@@ -447,7 +407,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider, T: transport::Read + transport::
         }
     }
 
-    /// Convert a Qid type to our FileType
     fn qid_type_to_file_type(qid_type: fcall::QidType) -> super::FileType {
         if qid_type.contains(fcall::QidType::DIR) {
             super::FileType::Directory
@@ -456,7 +415,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider, T: transport::Read + transport::
         }
     }
 
-    /// Convert getattr response to FileStatus
     fn rgetattr_to_file_status(attr: &fcall::Rgetattr) -> Result<super::FileStatus, Error> {
         let file_type = Self::qid_type_to_file_type(attr.qid.typ);
 
@@ -552,7 +510,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider, T: transport::Read + transport::
             self.client.clunk(parent_fid);
             if let Err(Error::Remote(ENOSYS | EOPNOTSUPP)) = &result {
                 self.unlinkat_supported.store(false, Ordering::SeqCst);
-                // fall back to `remove`
             } else {
                 return result;
             }
@@ -586,9 +543,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider, T: transport::Read + transport::
         flags: super::OFlags,
         mode: super::Mode,
     ) -> Result<FileFd<Platform, T>, super::errors::OpenError> {
-        // We don't support non-blocking, so ignore that flag instead of returning an error.
         let flags = flags - OFlags::NONBLOCK;
-        // Keep in step with `oflags_to_lopen` -- gm mutable fs-ninep-open-oflag-allowlist-never-panics.
         let currently_supported_oflags: OFlags = OFlags::RDONLY
             | OFlags::WRONLY
             | OFlags::RDWR
@@ -604,8 +559,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider, T: transport::Read + transport::
             | OFlags::DSYNC
             | OFlags::DIRECT
             | OFlags::NOATIME;
-        // An unlisted flag is reported, never fatal: `unimplemented!` here panicked the host
-        // runner. See gm mutable fs-ninep-open-oflag-allowlist-never-panics.
         if flags.intersects(currently_supported_oflags.complement()) {
             line_util_log::warn!(flags:? = flags; "open: unsupported open flag(s)");
             return Err(OpenError::PathError(PathError::InvalidPathname));
@@ -661,10 +614,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider, T: transport::Read + transport::
         buf: &mut [u8],
         offset: Option<usize>,
     ) -> Result<usize, super::errors::ReadError> {
-        // Clone the fid and offset lock out of the descriptor and release the
-        // table lock before issuing the potentially blocking 9P call. The fid
-        // keeps the pool slot reserved while the offset lock serializes
-        // implicit-offset I/O on this descriptor.
         let (fid, descriptor_offset) = self
             .line
             .descriptor_table()
@@ -791,7 +740,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider, T: transport::Read + transport::
         fd: &FileFd<Platform, T>,
         mode: super::Mode,
     ) -> Result<(), super::errors::ChmodError> {
-        // Reuse the fd's `fid`; never re-walk the path: gm mutable fs-ninep-chmodfd-reuses-fid-not-path.
         let fid = self
             .line
             .descriptor_table()
@@ -876,11 +824,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider, T: transport::Read + transport::
         let path = self.absolute_path(path)?;
         let fid = self.walk_to(&path)?;
 
-        // `*_SET` additionally tells the server "use the explicit value below", vs. just `*_TIME`
-        // alone which (per 9P2000.L) means "set to the server's current time" -- this trait's
-        // `set_times` contract only ever receives already-resolved explicit values (see its doc
-        // comment: `UTIME_NOW` resolution is the caller's responsibility), so both bits are
-        // always set together here.
         let mut valid = fcall::SetattrMask::empty();
         let wire_atime = match atime {
             Some(ts) => {
@@ -949,9 +892,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider, T: transport::Read + transport::
         oldpath: impl crate::path::Arg,
         newpath: impl crate::path::Arg,
     ) -> Result<(), LinkError> {
-        // The 9P client (`client.rs`) does not implement `Tlink`; wiring that up would mean
-        // implementing a new raw 9P protocol message from scratch, which is out of scope here.
-        // No current use of this filesystem needs to create hard links over 9P.
         let _ = (oldpath, newpath);
         Err(LinkError::Io)
     }
@@ -961,15 +901,11 @@ impl<Platform: sync::RawSyncPrimitivesProvider, T: transport::Read + transport::
         target: impl crate::path::Arg,
         linkpath: impl crate::path::Arg,
     ) -> Result<(), SymlinkError> {
-        // The 9P client (`client.rs`) does not implement `Tsymlink`; wiring that up would mean
-        // implementing a new raw 9P protocol message from scratch, which is out of scope here.
-        // No current use of this filesystem needs to create symlinks over 9P.
         let _ = (target, linkpath);
         Err(SymlinkError::Io)
     }
 
     fn read_link(&self, path: impl crate::path::Arg) -> Result<String, ReadLinkError> {
-        // See `symlink` above -- `Treadlink` is not implemented by the 9P client either.
         let _ = path;
         Err(ReadLinkError::Io)
     }
@@ -1061,14 +997,9 @@ impl<Platform: sync::RawSyncPrimitivesProvider, T: transport::Read + transport::
     }
 }
 
-/// Internal descriptor state for a 9P file descriptor
 struct Descriptor<Platform: sync::RawSyncPrimitivesProvider> {
-    /// The 9P fid for this file. Refcounted so concurrent in-flight
-    /// operations keep the pool slot reserved across `close`.
     fid: client::Fid<Platform>,
-    /// Current file offset (9P doesn't track this server-side)
     offset: Arc<sync::Mutex<Platform, usize>>,
-    /// The qid of the file (contains type and unique ID)
     qid: fcall::Qid,
 }
 

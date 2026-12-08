@@ -1,11 +1,3 @@
-// Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
-
-//! Apply a raw in-memory tar archive (e.g. [`super::export::export_all`]'s entries, serialized to
-//! tar by a `std`-capable caller) into any [`FileSystem`], via that trait's own
-//! `mkdir`/`open`/`write`/`symlink` calls. Walks the raw 512-byte POSIX header blocks directly
-//! (`tar_no_std`'s own iterator skips non-regular entries), staying `no_std`/`alloc`-only.
-
 use alloc::format;
 use alloc::string::String;
 
@@ -19,26 +11,11 @@ pub enum ImportError {
     Mkdir,
     MakeFifo,
     Symlink,
-    /// Opening the named file for writing failed.
     Open(alloc::string::String, super::errors::OpenError),
     Write,
     Close,
 }
 
-/// Parses `tar_data` as a POSIX tar archive and applies every regular-file, directory, FIFO and
-/// symlink entry into `fs`, creating ancestor directories as needed. `AlreadyExists` from `mkdir`
-/// is treated as success (the target filesystem may already provide `/tmp`, `/etc`); every other
-/// error is propagated. Character devices and hardlinks are skipped.
-///
-/// # Panics
-///
-/// Never in practice: the internal header cast can only fail to deref if `tar_data`'s length
-/// were shorter than the loop's own bounds check allows, which is structurally impossible given
-/// the `while block_index < total_blocks` guard immediately above it.
-///
-/// One entry failing does not stop the import: every other entry is still applied and the first
-/// error is returned at the end. (A cross-process fork child re-exports everything it adopted, so
-/// one stale unwritable file used to discard all of the child's real writes.)
 pub fn import_all<FS: FileSystem>(fs: &FS, tar_data: &[u8]) -> Result<(), ImportError> {
     super::with_root_identity(|| import_all_as_root(fs, tar_data))
 }
@@ -56,8 +33,6 @@ fn import_all_as_root<FS: FileSystem>(fs: &FS, tar_data: &[u8]) -> Result<(), Im
     let mut block_index = 0usize;
     let total_blocks = tar_data.len() / BLOCKSIZE;
     while block_index < total_blocks {
-        // SAFETY: `PosixHeader` is `#[repr(C, packed)]` and exactly `BLOCKSIZE` bytes; the loop
-        // guard above ensures a full block is available at this offset within `tar_data`.
         let header = unsafe {
             tar_data
                 .as_ptr()
@@ -67,7 +42,6 @@ fn import_all_as_root<FS: FileSystem>(fs: &FS, tar_data: &[u8]) -> Result<(), Im
                 .unwrap()
         };
         if header.is_zero_block() {
-            // One (or, at true end-of-archive, two) all-zero blocks terminate the archive.
             break;
         }
         block_index += 1;
@@ -120,9 +94,6 @@ fn import_all_as_root<FS: FileSystem>(fs: &FS, tar_data: &[u8]) -> Result<(), Im
                 };
                 match fs.symlink(target, &*path) {
                     Ok(()) => {}
-                    // Already present: replace it -- cross-process `fork()` children re-export
-                    // everything adopted from the parent, and erroring here silently lost the
-                    // child's real writes. See gm mutable fs-import-symlink-replace-fork.
                     Err(super::errors::SymlinkError::AlreadyExists) => {
                         let _ = fs.unlink(&*path);
                         record(fs.symlink(target, &*path).map_err(|_| ImportError::Symlink));
@@ -149,7 +120,6 @@ fn import_all_as_root<FS: FileSystem>(fs: &FS, tar_data: &[u8]) -> Result<(), Im
                 ));
             }
             _ => {
-                // Character devices and hardlinks: not produced by `export_all`, skipped.
                 let payload_blocks = header.payload_block_count().unwrap_or(0);
                 block_index += payload_blocks;
                 continue;
@@ -175,26 +145,13 @@ fn whiteout_target(path: &str) -> Option<String> {
     Some(format!("{directory}/{removed}"))
 }
 
-/// How one regular file's payload is to be applied to the reader's own copy.
-///
-/// A cross-process fork child's export is a patch, not a snapshot: `Whole` replaces the file, while
-/// `Append`/`Range` carry only the bytes that process changed, so a sibling's writes to regions it
-/// never touched survive. Encoded by the writer in the tar `gname` field; anything unrecognized is
-/// `Whole`, which is what every archive that is not one of those exports means.
 #[derive(Clone, Copy)]
 enum MergeSpec {
-    /// The payload IS the file.
     Whole,
-    /// The payload is a tail appended past `base`, the length the writer adopted the file at. It
-    /// lands at the END of the reader's copy if that has grown since, so two writers that both
-    /// appended from the same length do not overwrite one another.
     Append { base: usize },
-    /// The payload is a byte range at `offset`; the file is then zero-extended to `final_len`.
     Range { offset: usize, final_len: usize },
 }
 
-/// Prefix the writer puts in `gname` to mark a patch payload: `lbxmerge a <base>` or
-/// `lbxmerge r <offset> <final_len>`.
 const MERGE_MAGIC: &str = "lbxmerge";
 
 fn merge_spec_of(header: &tar_no_std::PosixHeader) -> MergeSpec {
@@ -218,9 +175,6 @@ fn merge_spec_of(header: &tar_no_std::PosixHeader) -> MergeSpec {
     }
 }
 
-/// Writes one regular file. The import applies another process's writes to the one shared
-/// filesystem, so a file whose mode forbids writing (e.g. Xvfb's 0444 `/tmp/.X1-lock`, re-exported
-/// by every child) is made writable for the write and its mode restored afterward.
 fn import_file<FS: FileSystem>(
     fs: &FS,
     path: &str,
@@ -263,14 +217,11 @@ fn import_file<FS: FileSystem>(
             }
         }
     } else {
-        // A patch: where to land it, and how long the writer's own copy ended up.
         let (at, extend_to) = match merge {
             MergeSpec::Append { base } => (existing_len.max(base), None),
             MergeSpec::Range { offset, final_len } => (offset, Some(final_len)),
             MergeSpec::Whole => (0, None),
         };
-        // `truncate` grows a short file with zero bytes, so a patch past the end lands at its
-        // offset instead of being appended where it does not belong.
         if at > existing_len && fs.truncate(&fd, at, true).is_err() {
             result = Err(ImportError::Write);
         }

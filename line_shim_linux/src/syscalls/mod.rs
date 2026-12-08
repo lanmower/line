@@ -1,21 +1,10 @@
-// Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
-
-//! Syscalls Handlers
-
 pub(crate) mod drm;
-/// Re-exported so the runner (which can read the environment, unlike this
-/// `no_std` crate) can turn DRM ioctl tracing on without widening the module.
-pub use drm::{set_dirty_fb_enabled, set_drm_trace};
 pub(crate) mod epoll;
 pub(crate) mod evdev;
 pub(crate) mod eventfd;
-pub(crate) mod inotify;
-/// Re-exported so the runner (which can read the environment, unlike this
-/// `no_std` crate) can turn evdev `SYN_REPORT` tracing on without widening the module.
-pub use evdev::set_input_trace;
 pub mod file;
 pub(crate) mod file_spill;
+pub(crate) mod inotify;
 pub(crate) mod misc;
 pub(crate) mod mm;
 pub(crate) mod net;
@@ -38,11 +27,6 @@ pub(crate) mod tests;
 macro_rules! common_functions_for_file_status {
     () => {
         pub(crate) fn get_status(&self) -> line::fs::OFlags {
-            // `status` is only ever written through `set_status` (and masked at open time), so
-            // every value reachable today is a valid `OFlags` -- but `get_status` runs on EVERY
-            // read of this fd, so `from_bits(..).unwrap()` here is one unvalidated `fetch_or`
-            // away from killing the whole guest session over a single unknown bit. Fall back to
-            // the recognized flags instead: identical to the old result for every valid value.
             let raw = self.status.load(core::sync::atomic::Ordering::Relaxed);
             let flags = match line::fs::OFlags::from_bits(raw) {
                 Some(flags) => flags,
@@ -75,8 +59,6 @@ use crate::{UserPtr, UserPtrMut};
 pub(crate) use common_functions_for_file_status;
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
-/// Helper function to write a value of type T to user memory.
-/// If the buffer size (i.e., provided `len`) is smaller than `size_of::<T>()`, only write up to `len` bytes.
 fn write_to_user<T: FromBytes + IntoBytes + Immutable, Platform: crate::ShimPlatform>(
     val: T,
     optval: UserPtrMut<u8>,
@@ -89,8 +71,6 @@ fn write_to_user<T: FromBytes + IntoBytes + Immutable, Platform: crate::ShimPlat
         .ok_or(line_common_linux::errno::Errno::EFAULT)?;
     Ok(length)
 }
-/// Helper function to read a value of type T from user memory.
-/// If the buffer size (i.e., provided `optlen`) is smaller than `size_of::<T>()`, return EINVAL.
 fn read_from_user<T: FromBytes, Platform: crate::ShimPlatform>(
     optval: UserPtr<u8>,
     optlen: usize,

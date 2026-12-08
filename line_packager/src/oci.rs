@@ -252,9 +252,6 @@ pub fn image_config(image_ref: &str) -> ImageConfig {
 }
 
 pub fn image_env(image_ref: &str) -> Vec<String> {
-    if std::env::var_os("LINE_IMAGE_ENV_OFF").is_some_and(|v| v != "0") {
-        return Vec::new();
-    }
     image_config(image_ref).environment()
 }
 

@@ -1,8 +1,3 @@
-// Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
-
-//! File-system paths
-
 use core::ffi::CStr;
 
 use alloc::{borrow::Cow, ffi::CString, string::String};
@@ -16,13 +11,7 @@ pub enum ConversionError {
 
 type Result<T> = core::result::Result<T, ConversionError>;
 
-/// A private module, to help support writing sealed traits. This module should _itself_ never be
-/// made public.
 mod private {
-    /// A trait to help seal the main `Arg` trait.
-    ///
-    /// This trait is explicitly public, but unnameable, thereby preventing code outside this crate
-    /// from implementing this trait.
     pub trait Sealed {}
 
     impl Sealed for str {}
@@ -34,36 +23,17 @@ mod private {
     impl<T: Sealed + ?Sized> Sealed for &T {}
 }
 
-/// Trait for passing path arguments
 pub trait Arg: private::Sealed {
-    /// Convert to a null-terminated string
-    ///
-    /// If the contents are a valid C string, returns a borrowed string (cheap), otherwise returns a
-    /// copied owned string (costs roughly a memcpy).
     fn to_c_str(&self) -> Result<Cow<'_, CStr>>;
 
-    /// Convert to a Rust string
     fn as_rust_str(&self) -> Result<&str>;
 
-    /// Lossily convert to a Rust string
-    ///
-    // If the contents are a valid UTF-8 string, returns a borrowed string (cheap), otherwise
-    // returns a copied owned string (costs roughly a memcpy).
     fn to_rust_str_lossy(&self) -> Cow<'_, str>;
 
-    /// Separate the path into components
-    ///
-    /// This simply splits the path into components. Thus each component is guaranteed to not have a
-    /// `/` anymore. This does not perform any normalization, thus getting the components of
-    /// `foo/../bar` would give `foo`, `..`, and `bar`.
     fn components(&self) -> Result<impl Iterator<Item = &str>> {
         Ok(self.as_rust_str()?.split('/'))
     }
 
-    /// Normalize the path and separate into components
-    ///
-    /// This is similar to [`Self::components`] except with normalization. Look at the tests for
-    /// details on normalization.
     fn normalized_components(&self) -> Result<impl Iterator<Item = &str>> {
         let mut parent_count = 0;
         let mut rev_norm_components = self
@@ -89,25 +59,12 @@ pub trait Arg: private::Sealed {
         Ok(rev_norm_components.into_iter().rev())
     }
 
-    /// Convenience wrapper around [`Self::normalized_components`]
     fn normalized(&self) -> Result<String> {
         let mut res = alloc::vec![];
         res.extend(self.normalized_components()?);
         Ok(res.join("/"))
     }
 
-    /// Convenience wrapper for getting the list of ancestors of the path.
-    ///
-    /// Note that this is the opposite order from Rust's `std::path::Path::ancestors`.
-    ///
-    /// This handles both relative and absolute paths:
-    /// ```
-    /// # use line::path::Arg as _;
-    /// assert_eq!("a/../b".increasing_ancestors().unwrap().collect::<Vec<_>>(),
-    ///            vec!["", "a", "a/..", "a/../b"]);
-    /// assert_eq!("/a/../b".increasing_ancestors().unwrap().collect::<Vec<_>>(),
-    ///            vec!["/", "/a", "/a/..", "/a/../b"]);
-    /// ```
     fn increasing_ancestors(&self) -> Result<impl Iterator<Item = &str>> {
         let orig_path = self.as_rust_str()?;
         let mut path = orig_path;

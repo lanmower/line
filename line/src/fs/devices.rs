@@ -1,10 +1,3 @@
-// Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
-
-//! Unix-y devices [`super::backend::Backend`].
-//!
-//! Provides `{stdin,stdout,null,urandom,...}` entries, intended to be mounted at `/dev`.
-
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -24,114 +17,64 @@ use super::errors::{
 use super::inode_allocator::InodeAllocator;
 use super::{DirEntry, FileStatus, FileType, Mode, NodeInfo, OFlags, Timestamp, UserInfo};
 
-/// Block size for stdio devices
 const STDIO_BLOCK_SIZE: usize = 1024;
-/// Block size for null device
 const NULL_BLOCK_SIZE: usize = 0x1000;
-/// Block size for /dev/urandom
 const URANDOM_BLOCK_SIZE: usize = 0x1000;
-/// Block size for /dev/zero
 const ZERO_BLOCK_SIZE: usize = 0x1000;
-/// Block size for /dev/random
 const RANDOM_BLOCK_SIZE: usize = 0x1000;
-/// Block size for /dev/full
 const FULL_BLOCK_SIZE: usize = 0x1000;
 
-/// Constant node information for all 3 stdio devices:
-/// ```console
-/// $ stat -L --format 'name=%-11n dev=%d ino=%i rdev=%r' /dev/stdin /dev/stdout /dev/stderr
-/// name=/dev/stdin  dev=64 ino=9 rdev=34822
-/// name=/dev/stdout dev=64 ino=9 rdev=34822
-/// name=/dev/stderr dev=64 ino=9 rdev=34822
-/// ```
-// XXX(jayb): Should we be pulling the device names and such from the inode allocator?
 const STDIO_NODE_INFO: NodeInfo = NodeInfo {
     dev: 64,
     ino: 9,
     rdev: core::num::NonZeroUsize::new(34822),
 };
-/// Node info for /dev/null
 const NULL_NODE_INFO: NodeInfo = NodeInfo {
     dev: 5,
     ino: 4,
-    // major=1, minor=3
     rdev: core::num::NonZeroUsize::new(0x103),
 };
-/// Node info for /dev/urandom
 const URANDOM_NODE_INFO: NodeInfo = NodeInfo {
     dev: 5,
     ino: 8,
-    // major=1, minor=9
     rdev: core::num::NonZeroUsize::new(0x109),
 };
-/// Node info for `/dev/tty0` (major=4, minor=0 -- the real Linux "current VT" console device).
-/// `seatd`'s `seat_update_vt` opens exactly this path and `VT_GETSTATE`s it to learn the active
-/// VT. See gm mutable mut-1789043589437.
 const TTY0_NODE_INFO: NodeInfo = NodeInfo {
     dev: 5,
     ino: 21,
-    // major=4, minor=0
     rdev: core::num::NonZeroUsize::new(0x0400),
 };
-/// Node info for `/dev/tty1` (major=4, minor=1 -- the first real numbered VT). This virtual
-/// device always reports VT 1 as active, so `/dev/tty1` is the node `seatd`'s `vt_open`/`vt_close`
-/// open once `VT_GETSTATE` on `/dev/tty0` names it. See gm mutable mut-1789043589437.
 const TTY1_NODE_INFO: NodeInfo = NodeInfo {
     dev: 5,
     ino: 22,
-    // major=4, minor=1
     rdev: core::num::NonZeroUsize::new(0x0401),
 };
-/// Node info for `/dev/zero` (major=1, minor=5 -- real Linux convention). Reads deliver endless
-/// NUL bytes, writes are discarded; GTK/GLib/Xorg mmap it as an anonymous-memory substitute.
-/// See gm mutable mut-1789043610245.
 const ZERO_NODE_INFO: NodeInfo = NodeInfo {
     dev: 5,
     ino: 23,
-    // major=1, minor=5
     rdev: core::num::NonZeroUsize::new(0x105),
 };
-/// Node info for `/dev/random` (major=1, minor=8 -- real Linux convention). libgcrypt/GnuTLS
-/// (dbus, at-spi, gvfs) open this directly; treated identically to [`Device::URandom`], line
-/// having no entropy-starvation model. See gm mutable mut-1789043610245.
 const RANDOM_NODE_INFO: NodeInfo = NodeInfo {
     dev: 5,
     ino: 24,
-    // major=1, minor=8
     rdev: core::num::NonZeroUsize::new(0x108),
 };
-/// Node info for `/dev/full` (major=1, minor=7 -- real Linux convention). Reads behave like
-/// `/dev/zero`; every write must fail, which some programs' error-handling paths depend on.
-/// See gm mutable mut-1789043610245.
 const FULL_NODE_INFO: NodeInfo = NodeInfo {
     dev: 5,
     ino: 25,
-    // major=1, minor=7
     rdev: core::num::NonZeroUsize::new(0x107),
 };
-/// Node info for `/dev/console` (major=5, minor=1 -- matching the major:minor observed in the
-/// real webtop image's own tar device-node entry for this path). Session/init-shaped guest code
-/// opens it directly. See gm mutable mut-1789043589437.
 const CONSOLE_NODE_INFO: NodeInfo = NodeInfo {
     dev: 5,
     ino: 26,
-    // major=5, minor=1
     rdev: core::num::NonZeroUsize::new(0x501),
 };
-/// Node info for `/dev/tty` (major=5, minor=0 -- real Linux convention). The
-/// controlling-terminal alias, distinct from the numbered VT devices (`tty0`/`tty1`).
-/// See gm mutable mut-1789043589437.
 const TTY_NODE_INFO: NodeInfo = NodeInfo {
     dev: 5,
     ino: 27,
-    // major=5, minor=0
     rdev: core::num::NonZeroUsize::new(0x500),
 };
 
-/// What `stat` reports for the `/dev/pts` devpts mount point.
-///
-/// Lives here although nothing in this crate mounts `/dev/pts`: `FileStatus` is
-/// `#[non_exhaustive]`, so only this crate can build one. The shim decides which ptys exist.
 #[must_use]
 pub fn devpts_dir_status() -> FileStatus {
     FileStatus {
@@ -155,17 +98,11 @@ pub fn devpts_dir_status() -> FileStatus {
     }
 }
 
-/// What `stat` reports for the pty slave `/dev/pts/<id>`.
-///
-/// The caller must already have established that this pty is allocated -- see
-/// [`devpts_dir_status`].
 #[must_use]
 pub fn devpts_slave_status(id: u32) -> FileStatus {
     FileStatus {
         nlink: 1,
         file_type: FileType::CharacterDevice,
-        // `rw-rw-rw-`. A slave is opened by whoever holds its id, and this crate models no tty
-        // group ownership to restrict it with.
         mode: Mode::RUSR
             .union(Mode::WUSR)
             .union(Mode::RGRP)
@@ -176,10 +113,7 @@ pub fn devpts_slave_status(id: u32) -> FileStatus {
         owner: UserInfo::ROOT,
         node_info: NodeInfo {
             dev: 5,
-            // Distinct per slave, so two ptys never look like the same file to a caller that
-            // compares `(dev, ino)`.
             ino: 0x1000 + id as usize,
-            // Real Linux devpts slaves are character devices 136:<id>.
             rdev: core::num::NonZeroUsize::new(0x8800 + id as usize),
         },
         blksize: 0x1000,
@@ -188,36 +122,12 @@ pub fn devpts_slave_status(id: u32) -> FileStatus {
     }
 }
 
-/// What `stat`/`access` report for a real AF_UNIX `bind()` path that some sibling process in this
-/// fork family has registered (`line_shim_linux::syscalls::unix::SharedUnixAddrPresenceTable`,
-/// a genuinely shared, cross-process-visible side table) but that does not exist in THIS
-/// process's own private, per-process writable filesystem layer.
-///
-/// **Why this exists.** Line's writable-layer content only crosses process boundaries at a
-/// cross-process `fork()`'s spawn/exit instants (see `docs/track-b-fork-fix-progress.md` and
-/// `line_platform_windows_userland::process_fork::CONTAINER_FS_SNAPSHOT_ENV_VAR`'s own doc
-/// comment for the honest limit: "nothing propagates to an already-running long-lived process
-/// between ITS OWN spawns"). A long-running, never-exiting cross-process-forked daemon (Xvfb,
-/// dbus-daemon) that `bind()`s a listening AF_UNIX socket therefore never republishes that
-/// filesystem write to any sibling for as long as it keeps running -- confirmed live as the exact
-/// cause of `webtop_stack.sh`'s `$XSOCK` wait loop never observing Xvfb's own socket path
-/// (twenty-fourth/twenty-fifth pass).
-///
-/// **Why this is the right fix, not the general writable-layer sync.** A bound AF_UNIX path is
-/// purely a NAME/existence marker -- line has no `FileType::Socket` variant at all, so
-/// `UnixSocketAddr::bind`'s own server-side path creation already represents it as an ordinary
-/// `RegularFile` in the OWNING process's filesystem view (`line_shim_linux/src/syscalls/
-/// unix.rs`). This function returns that SAME representation for a sibling's `stat`/`access`,
-/// rather than widening the general writable-layer sync to a periodic/continuous mechanism (a
-/// much larger, racier undertaking for content this table doesn't even carry).
 #[must_use]
 #[allow(
     clippy::cast_possible_truncation,
     reason = "the FNV-1a value is an opaque identity; narrowing it to usize on 32-bit targets is intended"
 )]
 pub fn cross_process_bound_unix_socket_status(path: &str) -> FileStatus {
-    // FNV-1a over the path, so two different bound paths never collide on `(dev, ino)` -- no
-    // hashing crate needed for this `no_std` module.
     let mut ino: u64 = 0xcbf2_9ce4_8422_2325;
     for b in path.as_bytes() {
         ino ^= u64::from(*b);
@@ -226,8 +136,6 @@ pub fn cross_process_bound_unix_socket_status(path: &str) -> FileStatus {
     FileStatus {
         nlink: 1,
         file_type: FileType::RegularFile,
-        // Matches `UnixSocketAddr::bind`'s own server-side creation mode exactly
-        // (`Mode::RWXU | Mode::RGRP | Mode::XGRP | Mode::ROTH | Mode::XOTH`).
         mode: Mode::RWXU
             .union(Mode::RGRP)
             .union(Mode::XGRP)
@@ -246,11 +154,9 @@ pub fn cross_process_bound_unix_socket_status(path: &str) -> FileStatus {
     }
 }
 
-/// `/dev/ptmx`, the pty multiplexer. Real Linux character device 5:2.
 const PTMX_NODE_INFO: NodeInfo = NodeInfo {
     dev: 5,
     ino: 28,
-    // major=5, minor=2
     rdev: core::num::NonZeroUsize::new(0x502),
 };
 
@@ -261,31 +167,13 @@ enum Device {
     Stderr,
     Null,
     URandom,
-    /// `/dev/tty0` -- the "currently active VT" console device (see [`TTY0_NODE_INFO`]).
     Tty0,
-    /// `/dev/tty1` -- the one numbered VT this virtual device ever reports as active (see
-    /// [`TTY1_NODE_INFO`]).
     Tty1,
-    /// `/dev/zero` -- endless NUL-byte stream on read, discards writes.
     Zero,
-    /// `/dev/random` -- treated identically to [`Device::URandom`]; this backend has no
-    /// entropy-starvation model to distinguish the two. See gm mutable mut-1789043610245.
     Random,
-    /// `/dev/full` -- reads behave like [`Device::Zero`]; every write fails with `ENOSPC`.
     Full,
-    /// `/dev/ptmx` -- the pty multiplexer. `open` never reaches this backend: the shim's
-    /// `do_open_resolved` intercepts it and returns a live master from its own registry.
-    /// Must stay in `Device::ALL` regardless, or `stat`/`access`/`readdir` return `ENOENT`, glibc's
-    /// `openpty`/`grantpt` fail, and `xfce4-terminal` reports "error creating pty".
-    /// See gm mutable mut-1789043570653.
     Ptmx,
-    /// `/dev/console` -- opens and stats successfully; byte-stream I/O is rejected rather than
-    /// faked. See gm mutable mut-1789043589437.
     Console,
-    /// `/dev/tty` -- the controlling-terminal alias, deliberately a FIXED node and NOT a real
-    /// per-session ctty redirect: `open_file_at` carries no caller identity, so this backend
-    /// cannot reach the shim's session state. Serves `isatty`/`ctermid`/stat probing only.
-    /// See gm mutable mut-1789043589437.
     Tty,
 }
 
@@ -348,8 +236,6 @@ impl Device {
             Device::Tty0 | Device::Tty1 => FileStatus {
                 nlink: 1,
                 file_type: FileType::CharacterDevice,
-                // Real VT nodes are `crw--w----` group `tty`; line's guest identity is
-                // always root, so group-writable suffices. See gm mutable mut-1789043627523.
                 mode: Mode::RUSR | Mode::WUSR | Mode::WGRP,
                 size: 0,
                 owner: UserInfo::ROOT,
@@ -395,8 +281,6 @@ impl Device {
             Device::Console => FileStatus {
                 nlink: 1,
                 file_type: FileType::CharacterDevice,
-                // Real /dev/console is `crw-------` (mode 0600), owner root -- matches the
-                // real webtop image's own tar entry for this path (major:minor 5:1).
                 mode: Mode::RUSR | Mode::WUSR,
                 size: 0,
                 owner: UserInfo::ROOT,
@@ -405,7 +289,6 @@ impl Device {
                 atime: Timestamp::default(),
                 mtime: Timestamp::default(),
             },
-            // `rw-rw-rw-`, matching real Linux: any user may open the multiplexer.
             Device::Ptmx => FileStatus {
                 nlink: 1,
                 file_type: FileType::CharacterDevice,
@@ -425,9 +308,6 @@ impl Device {
             Device::Tty => FileStatus {
                 nlink: 1,
                 file_type: FileType::CharacterDevice,
-                // Real /dev/tty is `crw-rw-rw-` (mode 0666) -- world-writable/readable since
-                // any process's own controlling terminal is meant to always be reachable via
-                // this path regardless of the tty's own group-restricted permissions.
                 mode: Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::WGRP | Mode::ROTH | Mode::WOTH,
                 size: 0,
                 owner: UserInfo::ROOT,
@@ -440,34 +320,6 @@ impl Device {
     }
 }
 
-/// LOUD diagnostic for an `open("/dev/<name>")` this backend does not register: without it the
-/// guest sees only a generic `ENOENT` and names no missing device.
-/// Must stay `format!`-free -- a fixed stack buffer straight to
-/// [`crate::platform::StdioProvider::write_to`] -- so it is safe where the heap may not be.
-/// See gm mutable mut-1789043615583.
-fn diag_raw_print_dev_open_miss<Platform: crate::platform::StdioProvider>(
-    platform: &Platform,
-    name: &str,
-) {
-    const PREFIX: &[u8] = b"[diag-dev-open-miss] unregistered /dev/ path opened: /dev/";
-    let mut line = [0u8; 192];
-    let mut pos = 0usize;
-    let n = PREFIX.len().min(line.len());
-    line[..n].copy_from_slice(&PREFIX[..n]);
-    pos += n;
-    let name_bytes = name.as_bytes();
-    let avail = line.len().saturating_sub(pos).saturating_sub(1);
-    let take = name_bytes.len().min(avail);
-    line[pos..pos + take].copy_from_slice(&name_bytes[..take]);
-    pos += take;
-    if pos < line.len() {
-        line[pos] = b'\n';
-        pos += 1;
-    }
-    let _ = platform.write_to(crate::platform::StdioOutStream::Stderr, &line[..pos]);
-}
-
-/// A [`super::backend::Backend`] that supports Unix-y devices.
 pub struct Devices<Platform>
 where
     Platform: RawSyncPrimitivesProvider
@@ -476,7 +328,6 @@ where
         + 'static,
 {
     line: Line<Platform>,
-    /// Stable inode info for this backend's root directory.
     root_inode: NodeInfo,
     _alloc: InodeAllocator,
 }
@@ -488,7 +339,6 @@ where
         + crate::platform::CrngProvider
         + 'static,
 {
-    /// Construct a new `Devices` backend.
     #[must_use]
     pub fn new(line: &Line<Platform>, allocator: InodeAllocator) -> Self {
         let root_inode = allocator.next();
@@ -500,15 +350,11 @@ where
     }
 }
 
-/// Owned file handle; identifies which device backs this fd.
 #[derive(Debug, Clone, Copy)]
 pub struct DeviceFileHandle {
     device: Device,
 }
 
-/// Directory handle
-// For devices, since no borrows are needed, we reuse this struct for both the walking handles as
-// well as the dir handles.
 #[derive(Debug, Clone, Copy)]
 pub struct DeviceDirHandle;
 
@@ -549,7 +395,6 @@ where
         components: &[&str],
     ) -> Result<WalkOutcome<WalkingDirHandle<'a>>, WalkError> {
         let from = from.into_typed::<Self>();
-        // Device files are final path targets, so directory walking must stop before them.
         if let Some(&component) = components.first() {
             if Device::from_name(component).is_some() {
                 return Ok(WalkOutcome {
@@ -589,21 +434,14 @@ where
     ) -> Result<Permissioned<FileHandle>, OpenError> {
         let _dir = dir.into_typed::<Self>();
         let Some(device) = Device::from_name(name) else {
-            diag_raw_print_dev_open_miss(self.line.x.platform, name);
             return Err(OpenError::PathError(PathError::NoSuchFileOrDirectory));
         };
 
         if flags.contains(OFlags::DIRECTORY) {
             return Err(OpenError::PathError(PathError::ComponentNotADirectory));
         }
-        // `O_NONBLOCK` must be accepted and ignored here, never rejected: libuv/Node reopens
-        // `/dev/stdin` non-blocking, and `EAGAIN` is delivered by the shim's `do_read` from
-        // `StdioStatusFlags` metadata, not by this stateless backend.
-        // See gm mutable mut-1789043596575.
 
         if flags.contains(OFlags::TRUNC) {
-            // Note: matching Linux behavior, this does not actually perform any truncation, and
-            // instead, it is silently ignored if you attempt to truncate upon opening stdio.
             debug_assert!(matches!(
                 self.truncate(
                     &FileHandle::from_typed::<Self>(DeviceFileHandle { device }),
@@ -644,24 +482,15 @@ where
                     | crate::platform::StdioReadError::Io => ReadError::Io,
                 }),
             Device::Stdout | Device::Stderr => Err(ReadError::NotForReading),
-            Device::Null => {
-                // /dev/null read returns EOF
-                Ok(0)
-            }
+            Device::Null => Ok(0),
             Device::URandom | Device::Random => {
-                // `/dev/random` is treated identically to `/dev/urandom`: no entropy-starvation
-                // model. See gm mutable mut-1789043610245.
                 self.line.x.platform.fill_bytes_crng(buf);
                 Ok(buf.len())
             }
             Device::Zero | Device::Full => {
-                // /dev/zero and /dev/full both deliver an endless NUL-byte stream on read.
                 buf.fill(0);
                 Ok(buf.len())
             }
-            // Reject, never return 0 bytes: `seatd` only ever ioctls these nodes, so a silent
-            // empty read would hide a real caller this backend cannot serve.
-            // See gm mutable mut-1789043589437.
             Device::Tty0 | Device::Tty1 | Device::Console | Device::Tty | Device::Ptmx => {
                 Err(ReadError::NotForReading)
             }
@@ -674,20 +503,12 @@ where
             Device::Stdin => return Err(WriteError::NotForWriting),
             Device::Stdout => crate::platform::StdioOutStream::Stdout,
             Device::Stderr => crate::platform::StdioOutStream::Stderr,
-            // /dev/zero discards writes, same as /dev/null.
             Device::Null | Device::Zero | Device::URandom | Device::Random => {
-                // Discarded, not stirred in: a real `/dev/[u]random` write perturbs the entropy
-                // pool (without raising the entropy count), which line does not model.
-                // See gm mutable mut-1789043610245.
                 return Ok(buf.len());
             }
             Device::Full => {
-                // Real `/dev/full` gives `ENOSPC`; `WriteError` has no no-space variant, so `Io`
-                // is the deliberate stand-in -- never `Ok`, which callers' error paths test for.
-                // See gm mutable mut-1789043610245.
                 return Err(WriteError::Io);
             }
-            // Reject, never silently succeed -- see gm mutable mut-1789043589437.
             Device::Tty0 | Device::Tty1 | Device::Console | Device::Tty | Device::Ptmx => {
                 return Err(WriteError::NotForWriting);
             }
@@ -793,25 +614,17 @@ where
     }
 }
 
-/// Node info for `/dev/dri/card0` (major=226, the real Linux DRM primary-node major).
 const DRI_CARD0_NODE_INFO: NodeInfo = NodeInfo {
     dev: 5,
     ino: 10,
-    // major=226, minor=0
     rdev: core::num::NonZeroUsize::new(0xE200),
 };
-/// Node info for `/dev/dri/renderD128` (major=226, minor=128, the real Linux DRM
-/// render-node convention -- render nodes start at minor 128).
 const DRI_RENDERD128_NODE_INFO: NodeInfo = NodeInfo {
     dev: 5,
     ino: 11,
-    // major=226, minor=128
     rdev: core::num::NonZeroUsize::new(0xE280),
 };
 
-/// A DRM device node -- `card0` (the control/modeset node) or `renderD128` (the render-only
-/// node). `renderD128` is exposed even though only the dumb-buffer path is implemented, because
-/// `libdrm` commonly probes for a render node and quietly skips it if absent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DriDevice {
     Card0,
@@ -836,8 +649,6 @@ impl DriDevice {
         FileStatus {
             nlink: 1,
             file_type: FileType::CharacterDevice,
-            // Real DRM nodes are `crw-rw----` group `video`; line's guest identity is
-            // always root, so group-readable suffices. See gm mutable mut-1789043627523.
             mode: Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::WGRP,
             size: 0,
             owner: UserInfo::ROOT,
@@ -849,10 +660,6 @@ impl DriDevice {
     }
 }
 
-/// A [`super::backend::Backend`] exposing `/dev/dri/{card0,renderD128}` -- the device-node SHAPE
-/// only (open/stat/permissions/listing); the DRM ioctl protocol lives in `line_shim_linux`'s
-/// `DrmSubsystem`. Must be a nested mount at `/dev/dri`: [`Devices`]' own `walk_directories` is a
-/// flat single-level namespace with no subdirectory support.
 pub struct DriDevices<Platform>
 where
     Platform: RawSyncPrimitivesProvider + 'static,
@@ -866,7 +673,6 @@ impl<Platform> DriDevices<Platform>
 where
     Platform: RawSyncPrimitivesProvider + 'static,
 {
-    /// Construct a new `DriDevices` backend.
     #[must_use]
     pub fn new(line: &Line<Platform>, allocator: InodeAllocator) -> Self {
         let root_inode = allocator.next();
@@ -878,13 +684,11 @@ where
     }
 }
 
-/// Owned file handle; identifies which DRI device node backs this fd.
 #[derive(Debug, Clone, Copy)]
 pub struct DriDeviceFileHandle {
     device: DriDevice,
 }
 
-/// Directory handle, reused for both walking and owned dir handles (no borrows needed).
 #[derive(Debug, Clone, Copy)]
 pub struct DriDeviceDirHandle;
 
@@ -980,9 +784,6 @@ where
     }
 
     fn read(&self, _h: &FileHandle, _buf: &mut [u8], _offset: usize) -> Result<usize, ReadError> {
-        // Real DRM `read()` delivers queued `drm_event` records, not pixel bytes, and that path
-        // is still a stub: reject rather than return 0, or a client polling for flip completion
-        // spins forever. See gm mutable mut-1789043637459.
         Err(ReadError::NotForReading)
     }
 
@@ -1067,19 +868,12 @@ where
     }
 }
 
-/// Node info for `/dev/input/event0` (major=13 "Input core", minor=64 "First event
-/// queue" -- both confirmed against the kernel's own
-/// `Documentation/admin-guide/devices.txt` registry, not guessed).
 const INPUT_EVENT0_NODE_INFO: NodeInfo = NodeInfo {
     dev: 5,
     ino: 12,
-    // major=13, minor=64
     rdev: core::num::NonZeroUsize::new(0x0D40),
 };
 
-/// An evdev input device node. Only `event0` is exposed: one combined keyboard+mouse node is a
-/// real, valid evdev shape (a USB keyboard-with-trackpad reports both `EV_KEY` and `EV_REL` on one
-/// node) and is sufficient for one virtual display with one virtual input source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputDevice {
     Event0,
@@ -1097,8 +891,6 @@ impl InputDevice {
         FileStatus {
             nlink: 1,
             file_type: FileType::CharacterDevice,
-            // Real evdev nodes are `crw-r-----` group `input`; line's guest identity is
-            // always root, so group-readable suffices. See gm mutable mut-1789043627523.
             mode: Mode::RUSR | Mode::WUSR | Mode::RGRP,
             size: 0,
             owner: UserInfo::ROOT,
@@ -1110,16 +902,8 @@ impl InputDevice {
     }
 }
 
-/// The set of currently-allocated pty ids, shared with `line_shim_linux`'s `GlobalState`.
-/// A deliberate mirror of the shim's own `pty_registry`, whose typed-fd values cannot cross the
-/// crate boundary; `ptmx_open`/`ptmx_closed`/`attach_pty_stdio` are the only sites that mutate
-/// either, so the two cannot drift.
 pub type PtsRegistry = alloc::collections::BTreeSet<u32>;
 
-/// A [`super::backend::Backend`] exposing `/dev/pts/<id>` for every live pty. It exists so that
-/// `/dev/pts` ITSELF is `open(O_DIRECTORY)`-able and listable: glibc's `ttyname_r` opens and scans
-/// that directory to cross-check its `/proc/self/fd` readlink, and fails every `openpty()` without
-/// it. Nested mount at `/dev/pts`, under the same constraint as [`DriDevices`].
 pub struct PtsDevices<Platform>
 where
     Platform: RawSyncPrimitivesProvider + 'static,
@@ -1131,8 +915,6 @@ impl<Platform> PtsDevices<Platform>
 where
     Platform: RawSyncPrimitivesProvider + 'static,
 {
-    /// Construct a new `PtsDevices` backend sharing the given `registry` -- the shim keeps its own
-    /// clone of the same `Arc` and updates it as ptys are allocated and freed.
     #[must_use]
     pub fn new(
         _line: &Line<Platform>,
@@ -1143,15 +925,11 @@ where
     }
 }
 
-/// Owned file handle; identifies which pty slave (by id) backs this fd. Never carries real I/O --
-/// the shim intercepts every `open("/dev/pts/<id>")` first; this is the correctly-shaped fallback
-/// for a stat/access that interception misses, so such a caller gets an answer and not a panic.
 #[derive(Debug, Clone, Copy)]
 pub struct PtsDeviceFileHandle {
     id: u32,
 }
 
-/// Directory handle, reused for both walking and owned dir handles (no borrows needed).
 #[derive(Debug, Clone, Copy)]
 pub struct PtsDeviceDirHandle;
 
@@ -1255,7 +1033,6 @@ where
     }
 
     fn read(&self, _h: &FileHandle, _buf: &mut [u8], _offset: usize) -> Result<usize, ReadError> {
-        // Real pty I/O never reaches this backend -- see gm mutable mut-1789043570653.
         Err(ReadError::NotForReading)
     }
 
@@ -1281,8 +1058,6 @@ where
 
     fn dir_status(&self, h: &DirHandle) -> Result<FileStatus, FileStatusError> {
         let _h = h.get_typed::<Self>();
-        // Must be the SAME shape the shim's own `stat("/dev/pts")` answers with, not a separate
-        // `root_inode`: glibc's `ttyname_r` compares the two. See gm mutable mut-1789043570653.
         Ok(devpts_dir_status())
     }
 
@@ -1332,10 +1107,6 @@ where
     }
 }
 
-/// A [`super::backend::Backend`] exposing `/dev/input/event0` -- the device-node SHAPE only
-/// (open/stat/permissions/listing); the evdev capability ioctls and `input_event` byte stream live
-/// in `line_shim_linux`'s `EvdevSubsystem`. Nested mount at `/dev/input`, under the same
-/// constraint as [`DriDevices`].
 pub struct InputDevices<Platform>
 where
     Platform: RawSyncPrimitivesProvider + 'static,
@@ -1349,7 +1120,6 @@ impl<Platform> InputDevices<Platform>
 where
     Platform: RawSyncPrimitivesProvider + 'static,
 {
-    /// Construct a new `InputDevices` backend.
     #[must_use]
     pub fn new(line: &Line<Platform>, allocator: InodeAllocator) -> Self {
         let root_inode = allocator.next();
@@ -1361,15 +1131,11 @@ where
     }
 }
 
-/// Owned file handle; identifies which input device node backs this fd (currently
-/// always [`InputDevice::Event0`], kept as a field rather than a unit struct so a
-/// second event node is a non-breaking addition later).
 #[derive(Debug, Clone, Copy)]
 pub struct InputDeviceFileHandle {
     device: InputDevice,
 }
 
-/// Directory handle, reused for both walking and owned dir handles (no borrows needed).
 #[derive(Debug, Clone, Copy)]
 pub struct InputDeviceDirHandle;
 
@@ -1465,9 +1231,6 @@ where
     }
 
     fn read(&self, _h: &FileHandle, _buf: &mut [u8], _offset: usize) -> Result<usize, ReadError> {
-        // `EvdevSubsystem` intercepts `read()` on this fd before this method is ever reached, so
-        // reaching it means something bypassed that interception: reject rather than return 0.
-        // See gm mutable mut-1789043637459.
         Err(ReadError::NotForReading)
     }
 
@@ -1552,24 +1315,11 @@ where
     }
 }
 
-/// A leaf file inside `/sys/class/drm/{card0,renderD128}/` -- exactly the set a real
-/// `libudev`/`libdrm` enumeration walk falls back to reading when no `udevd` database exists,
-/// which in line is always.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SysDrmFile {
-    /// `MAJOR=`/`MINOR=`/`DEVNAME=`/`SUBSYSTEM=` key=value lines, the same content the
-    /// kernel writes to the real uevent file and that `udevadm`/`libudev` parse to
-    /// populate a `udev_device`'s properties without needing a running `udevd`.
     Uevent,
-    /// `MAJOR:MINOR` (e.g. `226:0`), the standard sysfs device-node attribute.
     Dev,
-    /// Symlink to the (synthetic) `drm` subsystem directory -- `libudev` reads this
-    /// link's target basename to populate `udev_device_get_subsystem()`.
     Subsystem,
-    /// `<name>/device/uevent` -- the *device's own* uevent file, one level below
-    /// [`SysDrmFile::Uevent`]; libdrm's `drmGetDevice2()` fails without it. Deliberately absent
-    /// from `SysDrmFile::ALL`, which covers only the real `<name>/` directory, and therefore
-    /// reachable solely via [`SysDrmDirHandle::DeviceOf`].
     DeviceUevent,
 }
 
@@ -1585,40 +1335,32 @@ impl SysDrmFile {
     }
 }
 
-/// Node info for the `/sys/class/drm/card0` directory itself (distinct from
-/// `/dev/dri/card0`'s own [`DRI_CARD0_NODE_INFO`] -- sysfs directories and the device
-/// nodes they describe are always separate inodes on real Linux too).
 const SYS_DRM_CARD0_DIR_NODE_INFO: NodeInfo = NodeInfo {
     dev: 5,
     ino: 13,
     rdev: None,
 };
-/// Node info for the `/sys/class/drm/renderD128` directory itself.
 const SYS_DRM_RENDERD128_DIR_NODE_INFO: NodeInfo = NodeInfo {
     dev: 5,
     ino: 14,
     rdev: None,
 };
 
-/// Node info for the synthetic `/sys/class/drm/card0/device` directory.
 const SYS_DRM_CARD0_DEVICE_DIR_NODE_INFO: NodeInfo = NodeInfo {
     dev: 5,
     ino: 28,
     rdev: None,
 };
-/// Node info for the synthetic `/sys/class/drm/renderD128/device` directory.
 const SYS_DRM_RENDERD128_DEVICE_DIR_NODE_INFO: NodeInfo = NodeInfo {
     dev: 5,
     ino: 29,
     rdev: None,
 };
-/// Node info for the synthetic `/sys/class/drm/card0/device/drm` directory.
 const SYS_DRM_CARD0_DEVICE_DRM_DIR_NODE_INFO: NodeInfo = NodeInfo {
     dev: 5,
     ino: 30,
     rdev: None,
 };
-/// Node info for the synthetic `/sys/class/drm/renderD128/device/drm` directory.
 const SYS_DRM_RENDERD128_DEVICE_DRM_DIR_NODE_INFO: NodeInfo = NodeInfo {
     dev: 5,
     ino: 31,
@@ -1626,9 +1368,6 @@ const SYS_DRM_RENDERD128_DEVICE_DRM_DIR_NODE_INFO: NodeInfo = NodeInfo {
 };
 
 impl DriDevice {
-    /// The `MAJOR`/`MINOR`/`DEVNAME` values this device reports under
-    /// `/sys/class/drm/<name>/`, reusing the exact same major/minor numbers already
-    /// established for the real `/dev/dri/<name>` node so the two stay consistent.
     fn major_minor_devname(self) -> (u32, u32, &'static str) {
         match self {
             DriDevice::Card0 => (226, 0, "dri/card0"),
@@ -1643,7 +1382,6 @@ impl DriDevice {
         }
     }
 
-    /// Node info for this device's synthetic `<name>/device` directory.
     fn sys_device_dir_node_info(self) -> NodeInfo {
         match self {
             DriDevice::Card0 => SYS_DRM_CARD0_DEVICE_DIR_NODE_INFO,
@@ -1651,7 +1389,6 @@ impl DriDevice {
         }
     }
 
-    /// Node info for this device's synthetic `<name>/device/drm` directory.
     fn sys_device_drm_dir_node_info(self) -> NodeInfo {
         match self {
             DriDevice::Card0 => SYS_DRM_CARD0_DEVICE_DRM_DIR_NODE_INFO,
@@ -1660,10 +1397,6 @@ impl DriDevice {
     }
 }
 
-/// A [`super::backend::Backend`] serving the minimal `/sys/class/drm/{card0,renderD128}/` subtree
-/// a `libudev` DRM client enumerates (`uevent`/`dev`/`subsystem`), plus a synthetic
-/// `<name>/device/drm/<name>` looping back to `/sys/class/drm/<name>`: libdrm's
-/// `drmGetDeviceNameFromFd2()` (wlroots/labwc) `stat`s it or fails "Failed to create DRM backend".
 pub struct SysClassDrm<Platform>
 where
     Platform: RawSyncPrimitivesProvider + 'static,
@@ -1677,7 +1410,6 @@ impl<Platform> SysClassDrm<Platform>
 where
     Platform: RawSyncPrimitivesProvider + 'static,
 {
-    /// Construct a new `SysClassDrm` backend.
     #[must_use]
     pub fn new(line: &Line<Platform>, allocator: InodeAllocator) -> Self {
         let root_inode = allocator.next();
@@ -1689,21 +1421,14 @@ where
     }
 }
 
-/// Directory handle: the backend's mount root (`/sys/class/drm` itself), one specific device's
-/// subdirectory (`/sys/class/drm/<name>`), that device's synthetic `device` subdirectory, or that
-/// subdirectory's own `drm` subdirectory.
 #[derive(Debug, Clone, Copy)]
 pub enum SysDrmDirHandle {
     Root,
     Device(DriDevice),
-    /// `/sys/class/drm/<name>/device` -- the `DriDevice` is the device this synthetic
-    /// directory hangs off of (i.e. whose `device` component was walked), not a target.
     DeviceOf(DriDevice),
-    /// `/sys/class/drm/<name>/device/drm` -- same `DriDevice` semantics as `DeviceOf`.
     DeviceDrmOf(DriDevice),
 }
 
-/// Owned file handle; identifies which device's which sysfs attribute file backs this fd.
 #[derive(Debug, Clone, Copy)]
 pub struct SysDrmFileHandle {
     device: DriDevice,
@@ -1750,9 +1475,6 @@ where
                 let Some(device) = DriDevice::from_name(component) else {
                     return Err(WalkError::PathError(PathError::NoSuchFileOrDirectory));
                 };
-                // MUST be populated: the resolver reads `components.len()` both for per-level
-                // permissions and to know how many path components were consumed as directories.
-                // See gm mutable mut-1789043705517.
                 let walked = vec![WalkedComponent {
                     permissions: PermissionCheck::ByBackend,
                 }];
@@ -1763,9 +1485,6 @@ where
                         stop_reason: WalkStopReason::CompleteDirectory,
                     });
                 }
-                // Second component: a leaf file stops the walk -- the caller resolves the final
-                // component itself, as `TarRo` does -- while `device` continues it.
-                // See gm mutable mut-1789043705517.
                 if components.len() == 2 && SysDrmFile::from_name(components[1]).is_some() {
                     return Ok(WalkOutcome {
                         components: walked,
@@ -1778,9 +1497,6 @@ where
                         WalkingDirHandle::from_typed::<Self>(SysDrmDirHandle::DeviceOf(device)),
                         &components[2..],
                     )?;
-                    // Prepend BOTH components consumed here: `card0`/`renderD128` AND `device`
-                    // itself, which the delegated call never counts. Undercounting trips the
-                    // composer's own walk-length assertion. See gm mutable mut-1789043705517.
                     let mut components_out = walked;
                     components_out.push(WalkedComponent {
                         permissions: PermissionCheck::ByBackend,
@@ -1795,10 +1511,6 @@ where
                 Err(WalkError::PathError(PathError::NoSuchFileOrDirectory))
             }
             SysDrmDirHandle::Device(device) => {
-                // Re-entering with a handle already inside a device directory (e.g. via
-                // `walking_dir_at` after `openat(dirfd, ...)`): behave identically to the
-                // fresh-root walk above, just without re-consuming the device-name
-                // component (it was already consumed to produce this handle).
                 let Some(&component) = components.first() else {
                     return Ok(WalkOutcome {
                         components: vec![],
@@ -1818,7 +1530,6 @@ where
                         WalkingDirHandle::from_typed::<Self>(SysDrmDirHandle::DeviceOf(device)),
                         &components[1..],
                     )?;
-                    // Count the `device` component itself -- see gm mutable mut-1789043705517.
                     let mut components_out = vec![WalkedComponent {
                         permissions: PermissionCheck::ByBackend,
                     }];
@@ -1832,9 +1543,6 @@ where
                 Err(WalkError::PathError(PathError::NoSuchFileOrDirectory))
             }
             SysDrmDirHandle::DeviceOf(device) => {
-                // Inside the synthetic `<name>/device` directory: only `drm` exists here, and
-                // walking into it continues one more synthetic level.
-                // See gm mutable mut-1789043688678.
                 let Some(&component) = components.first() else {
                     return Ok(WalkOutcome {
                         components: vec![],
@@ -1861,8 +1569,6 @@ where
                         WalkingDirHandle::from_typed::<Self>(SysDrmDirHandle::DeviceDrmOf(device)),
                         &components[1..],
                     )?;
-                    // Prepend the `drm` component this arm consumed -- same walk-length
-                    // invariant; see gm mutable mut-1789043705517.
                     let mut components_out = walked;
                     components_out.append(&mut outcome.components);
                     return Ok(WalkOutcome {
@@ -1871,8 +1577,6 @@ where
                         stop_reason: outcome.stop_reason,
                     });
                 }
-                // Leaf stops, not walkable directories: libdrm's `drmGetDevice2()` fails if
-                // either is unhandled. See gm mutable mut-1789043688678.
                 if component == "subsystem" || component == "uevent" {
                     return Ok(WalkOutcome {
                         components: vec![],
@@ -1885,9 +1589,6 @@ where
                 Err(WalkError::PathError(PathError::NoSuchFileOrDirectory))
             }
             SysDrmDirHandle::DeviceDrmOf(device) => {
-                // Inside the synthetic `<name>/device/drm` directory: `card0`/`renderD128` each
-                // resolve back to the real `/sys/class/drm/<name>` -- the self-referencing loop
-                // real PCI topology produces. See gm mutable mut-1789043688678.
                 let Some(&component) = components.first() else {
                     return Ok(WalkOutcome {
                         components: vec![],
@@ -1910,9 +1611,6 @@ where
                         stop_reason: WalkStopReason::CompleteDirectory,
                     });
                 }
-                // Beyond here (e.g. `.../drm/card0/uevent`) delegate into the real
-                // `Device(target)` walk -- looping back is the point -- prepending the component
-                // this arm consumed. See gm mutable mut-1789043705517.
                 let mut outcome = self.walk_directories(
                     WalkingDirHandle::from_typed::<Self>(SysDrmDirHandle::Device(target)),
                     &components[1..],
@@ -1949,9 +1647,6 @@ where
         flags: OFlags,
     ) -> Result<Permissioned<FileHandle>, OpenError> {
         let dir = dir.into_typed::<Self>();
-        // `device/drm` has no leaf files of its own, so a plain-file open inside it is always
-        // `ENOENT`; `device` has exactly one (`uevent`), its `subsystem` being a symlink served
-        // by `read_link_at`. See gm mutable mut-1789043688678.
         let (device, file) = match dir {
             SysDrmDirHandle::Device(device) => {
                 let file = SysDrmFile::from_name(name)
@@ -2036,19 +1731,12 @@ where
                 let Some(SysDrmFile::Subsystem) = SysDrmFile::from_name(name) else {
                     return Ok(None);
                 };
-                // Only the basename is load-bearing: `libudev` reads it for
-                // `udev_device_get_subsystem()` and never walks the `../` hops.
-                // See gm mutable mut-1789043689557.
                 Ok(Some(String::from("../../../class/drm")))
             }
             SysDrmDirHandle::DeviceOf(_) => {
                 if name != "subsystem" {
                     return Ok(None);
                 }
-                // Must be `platform`, never `pci`: it is what the kernel itself reports for a
-                // bus-less DRM device (`simpledrm`/`vkms`) and the one value libdrm's
-                // `drm_device_get_subsystem_type()` accepts without erroring.
-                // See gm mutable mut-1789043688678.
                 Ok(Some(String::from("../../../bus/platform")))
             }
             SysDrmDirHandle::Root | SysDrmDirHandle::DeviceDrmOf(_) => Ok(None),
@@ -2064,9 +1752,6 @@ where
             }
             SysDrmFile::Dev => format!("{major}:{minor}\n"),
             SysDrmFile::Subsystem => return Err(ReadError::NotForReading),
-            // `drm_device_get_bustype()` only needs this file to exist and be readable -- no
-            // specific key -- bus classification having already happened via the `subsystem`
-            // symlink read just before. See gm mutable mut-1789043688678.
             SysDrmFile::DeviceUevent => String::from("DRIVER=line\n"),
         };
         let bytes = content.as_bytes();
@@ -2106,9 +1791,6 @@ where
         };
         Ok(FileStatus {
             nlink: 1,
-            // Real sysfs attribute files report as regular files (`lstat` on the
-            // `subsystem` symlink itself is handled by the resolver via `read_link_at`,
-            // never reaching here for a plain, symlink-following `open()`/`stat()`).
             file_type: FileType::RegularFile,
             mode: Mode::RUSR | Mode::RGRP | Mode::ROTH,
             size,
@@ -2200,23 +1882,14 @@ where
     }
 }
 
-/// Node info for the one file this backend serves, `/run/udev/data/c13:64`.
 const UDEV_DB_EVENT0_NODE_INFO: NodeInfo = NodeInfo {
     dev: 5,
     ino: 25,
     rdev: None,
 };
 
-/// The exact `E:` property lines `/run/udev/data/c13:64` must carry. libinput's
-/// `evdev_configure_device()` rejects any device without `ID_INPUT` ("not tagged as supported
-/// input device"); real udev derives these from `hwdb` rules at boot, which line has none of.
-/// See gm mutable mut-1789043722510.
 const UDEV_DB_EVENT0_CONTENT: &[u8] = b"E:ID_INPUT=1\nE:ID_INPUT_MOUSE=1\nE:ID_INPUT_KEYBOARD=1\n";
 
-/// A [`super::backend::Backend`] serving exactly one file, `/run/udev/data/c13:64` -- eudev's
-/// per-device database entry. Its mere openability sets `udev_device->is_initialized`, without
-/// which `libinput_udev_create_context()` silently skips the one virtual input device
-/// [`InputDevices`] exposes; its contents matter too, see `UDEV_DB_EVENT0_CONTENT`.
 pub struct UdevDb<Platform>
 where
     Platform: RawSyncPrimitivesProvider + 'static,
@@ -2230,7 +1903,6 @@ impl<Platform> UdevDb<Platform>
 where
     Platform: RawSyncPrimitivesProvider + 'static,
 {
-    /// Construct a new `UdevDb` backend.
     #[must_use]
     pub fn new(line: &Line<Platform>, allocator: InodeAllocator) -> Self {
         let root_inode = allocator.next();
@@ -2242,11 +1914,9 @@ where
     }
 }
 
-/// Owned file handle; only one file exists, so no fields are needed.
 #[derive(Debug, Clone, Copy)]
 pub struct UdevDbFileHandle;
 
-/// Directory handle, reused for both walking and owned dir handles (no borrows needed).
 #[derive(Debug, Clone, Copy)]
 pub struct UdevDbDirHandle;
 
@@ -2338,8 +2008,6 @@ where
     }
 
     fn read(&self, _h: &FileHandle, buf: &mut [u8], offset: usize) -> Result<usize, ReadError> {
-        // These `E:` lines are what make libinput's `evdev_configure_device()` tag this device
-        // as supported input at all, not merely "openable". See gm mutable mut-1789043722510.
         let content = UDEV_DB_EVENT0_CONTENT;
         if offset >= content.len() {
             return Ok(0);
@@ -2440,16 +2108,10 @@ where
     }
 }
 
-/// A leaf file inside `/sys/class/input/event0/` -- the same minimal set as [`SysDrmFile`], which
-/// is what a real `libudev` input client's `udev_enumerate_scan_devices()` walk reads, scoped to
-/// line's one virtual input device ([`InputDevice::Event0`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SysInputFile {
-    /// `MAJOR=`/`MINOR=`/`DEVNAME=`/`SUBSYSTEM=` key=value lines.
     Uevent,
-    /// `MAJOR:MINOR` (e.g. `13:64`), the standard sysfs device-node attribute.
     Dev,
-    /// Symlink to the (synthetic) `input` subsystem directory.
     Subsystem,
 }
 
@@ -2465,19 +2127,12 @@ impl SysInputFile {
     }
 }
 
-/// Node info for the `/sys/class/input/event0` directory itself (distinct from
-/// `/dev/input/event0`'s own [`INPUT_EVENT0_NODE_INFO`] -- sysfs directories and the
-/// device nodes they describe are always separate inodes on real Linux too).
 const SYS_INPUT_EVENT0_DIR_NODE_INFO: NodeInfo = NodeInfo {
     dev: 5,
     ino: 21,
     rdev: None,
 };
 
-/// A [`super::backend::Backend`] serving the minimal `/sys/class/input/event0/` subtree a
-/// `libudev` input client enumerates for the one node [`InputDevices`] exposes --
-/// `uevent`/`dev`/`subsystem`, never general sysfs. One device only, so unlike [`SysClassDrm`]
-/// there is no device-selector enum.
 pub struct SysClassInput<Platform>
 where
     Platform: RawSyncPrimitivesProvider + 'static,
@@ -2491,7 +2146,6 @@ impl<Platform> SysClassInput<Platform>
 where
     Platform: RawSyncPrimitivesProvider + 'static,
 {
-    /// Construct a new `SysClassInput` backend.
     #[must_use]
     pub fn new(line: &Line<Platform>, allocator: InodeAllocator) -> Self {
         let root_inode = allocator.next();
@@ -2503,16 +2157,12 @@ where
     }
 }
 
-/// Directory handle: either the backend's mount root (`/sys/class/input` itself) or
-/// inside the one device's subdirectory (`/sys/class/input/event0`).
 #[derive(Debug, Clone, Copy)]
 pub enum SysInputDirHandle {
     Root,
     Device,
 }
 
-/// Owned file handle; identifies which sysfs attribute file backs this fd (only one
-/// device exists, so no device selector is needed alongside the file kind).
 #[derive(Debug, Clone, Copy)]
 pub struct SysInputFileHandle {
     file: SysInputFile,
@@ -2800,21 +2450,10 @@ where
     }
 }
 
-/// The one `/sys/dev/char/<major>:<minor>` reverse-lookup symlink line's static device
-/// set needs, and its target directory under `/sys/class/*`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SysDevCharEntry {
-    /// `13:64` -- the virtual input device, target `../../class/input/event0`.
     Input,
-    /// `226:0` -- the virtual DRM primary node, target `../../class/drm/card0`. Required by
-    /// wlroots' `drmGetDeviceNameFromFd2()` (labwc/sway), which weston never calls -- so a
-    /// weston-only check passes with this entry missing while labwc aborts backend creation.
-    /// See gm mutable mut-1789043688678.
     Drm,
-    /// `226:128` -- the virtual DRM render node, target `../../class/drm/renderD128`. The same
-    /// reverse lookup as [`SysDevCharEntry::Drm`], needed by a later wlroots path: the GBM/EGL
-    /// render-node open, which reports `drmGetDevice2 failed` without it.
-    /// See gm mutable mut-1789043688678.
     DrmRender,
 }
 
@@ -2838,31 +2477,24 @@ impl SysDevCharEntry {
     }
 }
 
-/// Node info for the `13:64` entry.
 const SYS_DEV_CHAR_INPUT_NODE_INFO: NodeInfo = NodeInfo {
     dev: 5,
     ino: 26,
     rdev: None,
 };
 
-/// Node info for the `226:0` entry.
 const SYS_DEV_CHAR_DRM_NODE_INFO: NodeInfo = NodeInfo {
     dev: 5,
     ino: 27,
     rdev: None,
 };
 
-/// Node info for the `226:128` entry.
 const SYS_DEV_CHAR_DRM_RENDER_NODE_INFO: NodeInfo = NodeInfo {
     dev: 5,
     ino: 32,
     rdev: None,
 };
 
-/// A [`super::backend::Backend`] serving `/sys/dev/char/<major>:<minor>` -- the sysfs reverse
-/// lookup from a char device's `(major, minor)` back to its `/sys/class/*` directory. `libudev`'s
-/// `udev_device_new_from_devnum()` reads it; without it seatd silently closes the fd it just
-/// opened, and wlroots' `drmGetDeviceNameFromFd2()` fails.
 pub struct SysDevChar<Platform>
 where
     Platform: RawSyncPrimitivesProvider + 'static,
@@ -2876,7 +2508,6 @@ impl<Platform> SysDevChar<Platform>
 where
     Platform: RawSyncPrimitivesProvider + 'static,
 {
-    /// Construct a new `SysDevChar` backend.
     #[must_use]
     pub fn new(line: &Line<Platform>, allocator: InodeAllocator) -> Self {
         let root_inode = allocator.next();
@@ -2888,13 +2519,9 @@ where
     }
 }
 
-/// Directory handle: only the backend's mount root exists (a flat namespace, no
-/// per-entry subdirectories).
 #[derive(Debug, Clone, Copy)]
 pub struct SysDevCharDirHandle;
 
-/// Owned file handle; identifies which `<major>:<minor>` entry this fd is (only used for
-/// `read_link_at`, since the entry is always a symlink, never opened for read/write).
 #[derive(Debug, Clone, Copy)]
 pub struct SysDevCharFileHandle {
     entry: SysDevCharEntry,

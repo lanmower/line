@@ -1,17 +1,10 @@
-// Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
-
-//! Observer pattern utilities for event handling.
-
 use alloc::collections::btree_map::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::sync::{Mutex, RawSyncPrimitivesProvider};
 
-/// A trait for filtering events of type `E`.
 pub trait EventsFilter<E>: Send + Sync + 'static {
-    /// Returns `true` if the event should be processed.
     fn filter(&self, event: &E) -> bool;
 }
 
@@ -21,15 +14,10 @@ impl EventsFilter<super::Events> for super::Events {
     }
 }
 
-/// A trait for observers that can be notified of events.
 pub trait Observer<E>: Send + Sync {
-    /// Called when events of interest occur.
     fn on_events(&self, events: &E);
 }
 
-/// A key for managing observers with weak references.
-///
-/// This wrapper exists primarily to support `PartialOrd`/`Ord` on the `Weak` stored within it.
 struct ObserverKey<E> {
     observer: Weak<dyn Observer<E>>,
 }
@@ -55,24 +43,17 @@ impl<E> Ord for ObserverKey<E> {
 }
 
 impl<E> ObserverKey<E> {
-    /// Create a new observer key from a weak reference.
     fn new(observer: Weak<dyn Observer<E>>) -> Self {
         Self { observer }
     }
 
-    /// Attempt to upgrade the weak reference to a strong reference.
     fn upgrade(&self) -> Option<Arc<dyn Observer<E>>> {
         self.observer.upgrade()
     }
 }
 
-/// A Subject notifies interesting events to registered observers.
 pub struct Subject<E, F: EventsFilter<E>, Platform: RawSyncPrimitivesProvider> {
-    /// A table that maintains all interesting observers.
     observers: Mutex<Platform, BTreeMap<ObserverKey<E>, F>>,
-    /// Number of observers.
-    ///
-    /// This is used purely for fast-path optimizations.
     nums: AtomicUsize,
 }
 
@@ -85,7 +66,6 @@ impl<E, F: EventsFilter<E> + Default, Platform: RawSyncPrimitivesProvider> Defau
 }
 
 impl<E, F: EventsFilter<E>, Platform: RawSyncPrimitivesProvider> Subject<E, F, Platform> {
-    /// Create a new subject.
     pub fn new() -> Self {
         Self {
             observers: Mutex::new(BTreeMap::new()),
@@ -93,13 +73,6 @@ impl<E, F: EventsFilter<E>, Platform: RawSyncPrimitivesProvider> Subject<E, F, P
         }
     }
 
-    /// Remove entries whose weak references are no longer alive, decrementing
-    /// `nums` for each pruned entry.
-    ///
-    /// Called under the lock during registration to eagerly reclaim stale
-    /// entries from observers that were dropped without being explicitly
-    /// unregistered. `notify_observers` also calls this to prune before
-    /// dispatching events.
     fn prune_dead_observers(&self, observers: &mut BTreeMap<ObserverKey<E>, F>) {
         observers.retain(|observer, _| {
             if observer.upgrade().is_some() {
@@ -111,7 +84,6 @@ impl<E, F: EventsFilter<E>, Platform: RawSyncPrimitivesProvider> Subject<E, F, P
         });
     }
 
-    /// Register an observer with the given filter.
     pub fn register_observer(&self, observer: Weak<dyn Observer<E>>, filter: F) {
         let mut observers = self.observers.lock();
         self.prune_dead_observers(&mut observers);
@@ -123,7 +95,6 @@ impl<E, F: EventsFilter<E>, Platform: RawSyncPrimitivesProvider> Subject<E, F, P
         }
     }
 
-    /// Unregister an observer.
     pub fn unregister_observer(&self, observer: Weak<dyn Observer<E>>) {
         let mut observers = self.observers.lock();
         if observers.remove(&ObserverKey::new(observer)).is_some() {
@@ -131,17 +102,10 @@ impl<E, F: EventsFilter<E>, Platform: RawSyncPrimitivesProvider> Subject<E, F, P
         }
     }
 
-    /// Whether anything is registered for this subject's events right now.
-    ///
-    /// Deliberately the loose answer: `nums` still counts observers whose owner is gone but has
-    /// not been pruned yet, so this can over-report. Every caller uses it only to decide whether
-    /// delivering something to this subject is worth it, and over-reporting leaves the behaviour
-    /// that predates the check in place.
     pub fn has_observers(&self) -> bool {
         self.nums.load(Ordering::Relaxed) != 0
     }
 
-    /// Notify all observers of the given events.
     pub fn notify_observers(&self, events: E) {
         if self.nums.load(Ordering::Relaxed) == 0 {
             return;

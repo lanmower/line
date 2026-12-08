@@ -1,16 +1,7 @@
-// Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
-
-//! Implementations of trivial providers.
-//!
-//! Most users of Line may possibly need more featureful providers, provided by other crates;
-//! however, some users might find these sufficient for their use case.
-
 use super::{RawConstPointer, RawMutPointer, TimerHandle};
 
 use zerocopy::{FromBytes, IntoBytes};
 
-/// A [`TimerHandle`] for [`super::TimerProvider`].
 pub enum UnsupportedTimerHandle {}
 
 impl TimerHandle for UnsupportedTimerHandle {
@@ -19,25 +10,14 @@ impl TimerHandle for UnsupportedTimerHandle {
     }
 }
 
-/// A trivial [`RawConstPointer`] that is literally just `*const T`.
-///
-/// Useful for purely-userland contexts.
-// NOTE: We explicitly write the `T: Sized` bound to explicitly document that
-// these need to be "thin" pointers, and that "fat" pointers (i.e., pointers to
-// DSTs) are unsupported.
 #[derive(FromBytes, IntoBytes)]
 #[repr(transparent)]
 pub struct TransparentConstPtr<T: Sized> {
-    /// An exposed-provenance address of the pointer. See [`Self::as_ptr`] for
-    /// more details.
     inner: usize,
     _phantom_ptr: core::marker::PhantomData<*const T>,
 }
 
 impl<T> TransparentConstPtr<T> {
-    /// Explicitly-private function.  See
-    /// [`super::common_providers::userspace_pointers::UserConstPtr::as_ptr`]
-    /// for more details.
     fn as_ptr(&self) -> *const T {
         core::ptr::with_exposed_provenance(self.inner)
     }
@@ -60,13 +40,7 @@ impl<T: FromBytes> RawConstPointer<T> for TransparentConstPtr<T> {
             return None;
         }
         let p = ptr.wrapping_offset(count);
-        // SAFETY: We checked the pointer is non-null and aligned. The FromBytes bound
-        // on T guarantees that any byte pattern is valid for T, so reading from valid
-        // memory is safe.
         Some(match size_of::<T>() {
-            // Try to ensure a single access for primitive types. The use of
-            // volatile here is dubious--this should really use inline asm or
-            // perhaps atomic loads.
             1 | 2 | 4 | 8 => unsafe { p.read_volatile() },
             _ => unsafe { p.read() },
         })
@@ -76,8 +50,6 @@ impl<T: FromBytes> RawConstPointer<T> for TransparentConstPtr<T> {
         if ptr.is_null() || !ptr.is_aligned() {
             return None;
         }
-        // SAFETY: We checked the pointer is non-null and aligned. The FromBytes bound
-        // on T guarantees that any byte pattern is valid for T.
         let mut boxed = alloc::boxed::Box::<[T]>::new_uninit_slice(len);
         unsafe {
             core::ptr::copy_nonoverlapping(ptr, boxed.as_mut_ptr().cast(), len);
@@ -96,25 +68,14 @@ impl<T: FromBytes> RawConstPointer<T> for TransparentConstPtr<T> {
     }
 }
 
-/// A trivial [`RawMutPointer`] that is literally just `*mut T`.
-///
-/// Useful for purely-userland contexts.
-// NOTE: We explicitly write the `T: Sized` bound to explicitly document that
-// these need to be "thin" pointers, and that "fat" pointers (i.e., pointers to
-// DSTs) are unsupported.
 #[derive(FromBytes, IntoBytes)]
 #[repr(transparent)]
 pub struct TransparentMutPtr<T: Sized> {
-    /// An exposed-provenance address of the pointer. See [`Self::as_ptr`] for
-    /// more details.
     inner: usize,
     _phantom_ptr: core::marker::PhantomData<*mut T>,
 }
 
 impl<T> TransparentMutPtr<T> {
-    /// Explicitly-private function.  See
-    /// [`super::common_providers::userspace_pointers::UserConstPtr::as_ptr`]
-    /// for more details.
     fn as_ptr(&self) -> *mut T {
         core::ptr::with_exposed_provenance_mut(self.inner)
     }
@@ -136,13 +97,7 @@ impl<T: FromBytes> RawConstPointer<T> for TransparentMutPtr<T> {
         if ptr.is_null() || !ptr.is_aligned() {
             return None;
         }
-        // SAFETY: We checked the pointer is non-null and aligned. The FromBytes bound
-        // on T guarantees that any byte pattern is valid for T, so reading from valid
-        // memory is safe.
         Some(match size_of::<T>() {
-            // Try to ensure a single access for primitive types. The use of
-            // volatile here is dubious--this should really use inline asm or
-            // perhaps atomic loads.
             1 | 2 | 4 | 8 => unsafe { ptr.offset(count).read_volatile() },
             _ => unsafe { ptr.offset(count).read() },
         })
@@ -152,8 +107,6 @@ impl<T: FromBytes> RawConstPointer<T> for TransparentMutPtr<T> {
         if ptr.is_null() || !ptr.is_aligned() {
             return None;
         }
-        // SAFETY: We checked the pointer is non-null and aligned. The FromBytes bound
-        // on T guarantees that any byte pattern is valid for T.
         let mut boxed = alloc::boxed::Box::<[T]>::new_uninit_slice(len);
         unsafe {
             core::ptr::copy_nonoverlapping(ptr, boxed.as_mut_ptr().cast(), len);
@@ -178,8 +131,6 @@ impl<T: FromBytes + IntoBytes> RawMutPointer<T> for TransparentMutPtr<T> {
             return None;
         }
         let p = ptr.wrapping_offset(count);
-        // SAFETY: We checked the pointer is non-null and aligned. The IntoBytes bound
-        // on T guarantees that T can be safely written as bytes.
         unsafe {
             *p = value;
         }
@@ -197,8 +148,6 @@ impl<T: FromBytes + IntoBytes> RawMutPointer<T> for TransparentMutPtr<T> {
         if !(p as usize).is_multiple_of(align_of::<u32>()) {
             return None;
         }
-        // SAFETY: non-null, aligned, and `T` is a 4-byte `FromBytes + IntoBytes` type, so it
-        // shares a representation with `u32`.
         unsafe {
             let cur: u32 = core::mem::transmute_copy(&current);
             let nxt: u32 = core::mem::transmute_copy(&new);

@@ -1,6 +1,3 @@
-// Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
-
 use crate::ShimPlatform;
 use crate::UserPtrMut;
 use crate::syscalls::signal::{DeliverFault, SignalState};
@@ -18,16 +15,6 @@ struct SignalFrame {
     return_address: usize,
     ucontext: Ucontext,
     siginfo: Siginfo,
-    // Real Linux places the FP/SSE state adjacent to (not inside) `Ucontext`, pointed to by
-    // `mcontext.fpstate` -- guest signal handlers/libc dereference through that pointer, never
-    // assume a fixed offset from the frame's own start, so this field's exact position in
-    // `SignalFrame` is free (kept last purely so `get_signal_frame`'s size math stays a simple
-    // sum). `xmm0`-`xmm15`'s live bytes (`get_fp_state`) go into `fpregs.xmm_space`; every other
-    // `FpState` field is left at Linux's own standard post-reset value (cwd/twd = 0xffff, mxcsr =
-    // the SSE default 0x1f80, matching what a freshly-reset x87/SSE unit reads as) since this
-    // shim tracks no x87 state at all -- an honest "no x87 activity happened" value, not a
-    // fabricated one, matching this codebase's own standing invariant against writing register
-    // values not read from a live, real source.
     fpregs: FpState,
 }
 
@@ -42,13 +29,10 @@ pub(super) fn sp(ctx: &PtRegs) -> usize {
 pub(super) fn get_signal_frame(sp: usize, _action: &SigAction) -> usize {
     let mut frame_addr = sp;
 
-    // Skip the redzone.
     frame_addr = frame_addr.wrapping_sub(128);
 
-    // Space for the signal frame.
     frame_addr = frame_addr.wrapping_sub(core::mem::size_of::<SignalFrame>());
 
-    // Align the frame (offset by 8 bytes for return address)
     frame_addr &= !15;
     frame_addr = frame_addr.wrapping_sub(8);
 
@@ -65,17 +49,6 @@ impl<Platform: ShimPlatform> SignalState<Platform> {
         ctx: &mut PtRegs,
         sigreturn_trampoline: usize,
     ) -> Result<(), DeliverFault> {
-        // Prefer line's own synthesized trampoline (see `Task::ensure_sigreturn_trampoline`'s
-        // x86_64 doc comment) over the guest's real `action.restorer` (glibc always sets this via
-        // `SA_RESTORER`, almost always to `__restore_rt`) whenever it was allocated. Returning
-        // through the real restorer routes through its actual `mov $0xf,%rax ; syscall` body,
-        // which `line_syscall_rewriter` must overwrite in place to intercept -- destroying the
-        // literal 9-byte signal-frame signature every non-CFI unwinder (including glibc's own, and
-        // Xvfb's in-guest `xorg_backtrace()`) pattern-matches. Falling back to `action.restorer`
-        // only when trampoline allocation itself failed (guest out of address space) keeps the
-        // previous behavior as a safety net rather than a hard requirement; falling back to a
-        // hard error only when NEITHER is available matches the previous RESTORER-required
-        // contract for that case.
         let restorer = if sigreturn_trampoline != 0 {
             sigreturn_trampoline
         } else if action.flags.contains(SaFlags::RESTORER) {
@@ -83,12 +56,6 @@ impl<Platform: ShimPlatform> SignalState<Platform> {
         } else {
             return Err(DeliverFault);
         };
-        // A zero restorer means the handler's own `ret` jumps to address 0, which faults as a
-        // user-mode instruction fetch from unmapped memory and is then indistinguishable from a
-        // wild jump in the guest's own code -- live-caught 2026-10-02 (Chromium pid 41:
-        // `Exception(14) error_code=0x14 rip=0x0 cr2=0x0`). Refusing the delivery turns it into
-        // the synchronous `SIGSEGV` `DeliverFault` already produces, with the refusal on record,
-        // instead of silently resuming the guest at 0.
         if restorer == 0 {
             line_util_log::warn!(
                 sigreturn_trampoline:? = sigreturn_trampoline,
@@ -100,15 +67,7 @@ impl<Platform: ShimPlatform> SignalState<Platform> {
 
         let last_exception = self.last_exception.get();
 
-        // Capture the guest's real xmm0-xmm15 now, before writing anything -- `get_fp_state`
-        // returning `Err` (platform doesn't support it, e.g. this thread's TLS isn't installed)
-        // means falling back to real Linux's own null-`fpstate` convention (no FP state saved
-        // this delivery) rather than fabricating a value, matching how a real Linux kernel build
-        // without FPU support behaves for `fpstate`.
         let mut fpregs = FpState::new_zeroed();
-        // Standard x87/SSE post-reset values (real Linux's own defaults for a task that has done
-        // no x87 activity this shim doesn't track) -- honest placeholders for state that
-        // genuinely was never captured, not fabricated register content.
         fpregs.cwd = 0xffff;
         fpregs.swd = 0xffff;
         fpregs.twd = 0xffff;
@@ -129,7 +88,7 @@ impl<Platform: ShimPlatform> SignalState<Platform> {
             return_address: restorer,
             ucontext: Ucontext {
                 flags: 0,
-                link: 0, // core::ptr::null_mut(),
+                link: 0,
                 stack: self.altstack.get(),
                 mcontext: Sigcontext {
                     r8: ctx.r8 as u64,
@@ -236,11 +195,6 @@ pub(super) fn restore_sigcontext(
     ctx.rsp = rsp.trunc();
     ctx.rip = rip.trunc();
     ctx.eflags = rflags.trunc();
-
-    // xmm0-xmm15 are restored by this function's caller (`sys_rt_sigreturn`, in mod.rs) before
-    // calling here -- it has the platform handle this function does not, and needs the
-    // still-typed `Sigcontext.fpstate` guest pointer (already discarded above via `fpstate: _`)
-    // to read the FpState block from guest memory.
 
     ctx.rax
 }

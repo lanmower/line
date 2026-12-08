@@ -1,8 +1,3 @@
-// Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
-
-//! Definitions for x86_64 signal context structures.
-
 use zerocopy::{FromBytes, IntoBytes};
 
 #[repr(C)]
@@ -35,7 +30,7 @@ pub struct Sigcontext {
     pub rcx: u64,
     pub rsp: u64,
     pub rip: u64,
-    pub rflags: u64, /* RFLAGS */
+    pub rflags: u64,
     pub cs: u16,
     pub gs: u16,
     pub fs: u16,

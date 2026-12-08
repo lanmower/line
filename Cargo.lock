@@ -1689,7 +1689,6 @@ dependencies = [
 name = "line"
 version = "0.1.0"
 dependencies = [
- "arrayvec",
  "bitflags 2.13.1",
  "buddy_system_allocator",
  "either",
@@ -1820,8 +1819,6 @@ dependencies = [
 name = "line_syscall_rewriter"
 version = "0.1.0"
 dependencies = [
- "anyhow",
- "clap",
  "iced-x86",
  "insta",
  "object",

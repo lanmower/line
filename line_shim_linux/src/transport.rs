@@ -1,8 +1,3 @@
-// Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
-
-//! Spin-polling TCP transport over the shim's internal network stack.
-
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 
@@ -14,15 +9,10 @@ use line_common_linux::{SockFlags, SockType, errno::Errno};
 use crate::syscalls::net::SocketFd;
 use crate::{GlobalStateHandle, ShimFS, ShimPlatform};
 
-/// Handles socket cleanup on drop without exposing the `FS` generic.
-///
-/// This is stored as `Box<dyn DropGuard>` inside [`ShimTransport`] so that the
-/// transport itself does not need to be generic over `FS`.
 trait DropGuard: Send + Sync {
     fn close(&mut self);
 }
 
-/// Concrete, generic implementation of [`DropGuard`].
 struct SocketDropGuard<Platform: ShimPlatform, FS: ShimFS> {
     global: GlobalStateHandle<Platform, FS>,
     sockfd: SocketFd<Platform>,
@@ -37,52 +27,23 @@ impl<Platform: ShimPlatform, FS: ShimFS> DropGuard for SocketDropGuard<Platform,
     }
 }
 
-/// A spin-polling TCP transport backed by a raw `SocketFd` and its [`NetworkProxy`].
-///
-/// The socket lives in the line descriptor table (for metadata / proxy) but is
-/// **not** registered in the guest's file-descriptor table, keeping it invisible
-/// to the guest program.
-///
-/// All I/O goes through the non-blocking [`NetworkProxy`] methods directly
-/// (`try_read` / `try_write`), with spin-polling when data is not yet available.
-/// This avoids the need for a `WaitState` or any association with a particular
-/// guest `Task`.
 pub struct ShimTransport<Platform: ShimPlatform> {
     drop_guard: Box<dyn DropGuard>,
     proxy: Arc<NetworkProxy<Platform>>,
 }
 
 impl<Platform: ShimPlatform> ShimTransport<Platform> {
-    /// Create a TCP socket, connect it to `addr`, and return a transport.
-    ///
-    /// The socket is created via [`line::net::Network::socket`] and initialised
-    /// with `GlobalState::initialize_socket` so that the channel-based proxy is
-    /// set up, but the socket is **not** assigned a guest fd number.
-    ///
-    /// Connection and all subsequent I/O use the [`NetworkProxy`] directly,
-    /// spin-polling when the operation cannot complete immediately.
     pub(crate) fn connect<FS: ShimFS>(
         global: GlobalStateHandle<Platform, FS>,
         addr: core::net::SocketAddr,
     ) -> Result<Self, Errno> {
-        // 1. Create the raw socket.
         let sockfd = global
             .net_lock()
             .socket(line::net::Protocol::Tcp)
             .map_err(Errno::from)?;
 
-        // 2. Initialise metadata / proxy in the line descriptor table.
         let proxy = global.initialize_socket(&sockfd, SockType::Stream, SockFlags::empty());
 
-        // 3. Initiate the TCP connection.
-        //
-        // The `net_lock` guard is bound and dropped INSIDE the block: `match
-        // global.net_lock().connect(..)` keeps the temporary guard alive to the end
-        // of the whole `match`, so the `spin_loop()` in the `InProgress` arm would
-        // run with the cross-process `net_lock` HELD -- a connect that never
-        // completes would then spin forever while every other host process in the
-        // fork family queues behind that lock (the same whole-guest freeze shape as
-        // `16f3e76`, on the guest side instead of the worker's).
         let mut check_progress = false;
         loop {
             let result = {
@@ -116,7 +77,6 @@ impl<Platform: ShimPlatform> transport::Read for ShimTransport<Platform> {
         loop {
             match self.proxy.try_read(buf, ReceiveFlags::empty(), None) {
                 Ok(0) => {
-                    // No data yet — spin until something arrives.
                     core::hint::spin_loop();
                 }
                 Ok(n) => return Ok(n),
@@ -132,7 +92,6 @@ impl<Platform: ShimPlatform> transport::Write for ShimTransport<Platform> {
             match self.proxy.try_write(buf, SendFlags::empty(), None) {
                 Ok(n) => return Ok(n),
                 Err(ChannelWriteError::BufferFull) => {
-                    // TX ring full — spin until space opens up.
                     core::hint::spin_loop();
                 }
                 Err(_) => return Err(transport::WriteError),
@@ -141,7 +100,6 @@ impl<Platform: ShimPlatform> transport::Write for ShimTransport<Platform> {
     }
 }
 
-// require network support
 #[cfg(target_os = "linux")]
 #[cfg(test)]
 mod tests {
@@ -194,7 +152,7 @@ mod tests {
                         "1",
                     ])
                     .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::null())
                     .spawn()
                     .expect("failed to start diod – is it installed? (`apt install diod`)");
 
@@ -248,18 +206,9 @@ mod tests {
         fn drop(&mut self) {
             let _ = self.child.kill();
             let _ = self.child.wait();
-            if let Some(mut stderr) = self.child.stderr.take() {
-                use std::io::Read as _;
-                let mut output = std::string::String::new();
-                let _ = stderr.read_to_string(&mut output);
-                if !output.is_empty() {
-                    std::eprintln!("--- diod stderr ---\n{output}\n--- end diod stderr ---");
-                }
-            }
         }
     }
 
-    /// Helper to create a `SocketAddr` for connection.
     fn socket_addr(ip: [u8; 4], port: u16) -> SocketAddr {
         SocketAddr::V4(SocketAddrV4::new(
             Ipv4Addr::new(ip[0], ip[1], ip[2], ip[3]),
@@ -290,17 +239,11 @@ mod tests {
             .expect("failed to create 9P filesystem")
     }
 
-    // -----------------------------------------------------------------------
-    // Tests (require TUN device + diod)
-    // -----------------------------------------------------------------------
-
     #[test]
     fn test_tun_nine_p_create_and_read_file() {
         let Some(task) = init_tun_platform(TUN_DEVICE_NAME) else {
             return;
         };
-        // These tests drive a REAL `diod` over the TUN link, so it is a host dependency, not
-        // something the shim can supply -- skip where it is not installed (`apt install diod`).
         if !host_program_available("diod") {
             std::eprintln!("SKIPPED: `diod` is not installed on this host");
             return;
@@ -309,7 +252,6 @@ mod tests {
         let server = DiodServer::start();
         let fs = connect_9p(&task, &server);
 
-        // Create a file and write to it.
         let fd = fs
             .open("/hello.txt", OFlags::CREAT | OFlags::WRONLY, Mode::RWXU)
             .expect("failed to create file via 9P");
@@ -319,13 +261,11 @@ mod tests {
         assert_eq!(written, data.len());
         fs.close(&fd).expect("failed to close file");
 
-        // Verify on host.
         let host_path = server.export_path().join("hello.txt");
         assert!(host_path.exists(), "file should exist on host");
         let host_content = std::fs::read_to_string(&host_path).unwrap();
         assert_eq!(host_content, "Hello from line shim 9P!");
 
-        // Read back through 9P.
         let fd = fs
             .open("/hello.txt", OFlags::RDONLY, Mode::empty())
             .expect("failed to open file for reading");
@@ -341,8 +281,6 @@ mod tests {
         let Some(task) = init_tun_platform(TUN_DEVICE_NAME) else {
             return;
         };
-        // These tests drive a REAL `diod` over the TUN link, so it is a host dependency, not
-        // something the shim can supply -- skip where it is not installed (`apt install diod`).
         if !host_program_available("diod") {
             std::eprintln!("SKIPPED: `diod` is not installed on this host");
             return;
@@ -350,7 +288,6 @@ mod tests {
 
         let server = DiodServer::start();
 
-        // Pre-populate files on the host side.
         std::fs::write(server.export_path().join("host_file.txt"), "from host").unwrap();
         std::fs::create_dir(server.export_path().join("host_dir")).unwrap();
         std::fs::write(
@@ -361,7 +298,6 @@ mod tests {
 
         let fs = connect_9p(&task, &server);
 
-        // Read file created on the host through 9P.
         let fd = fs
             .open("/host_file.txt", OFlags::RDONLY, Mode::empty())
             .expect("failed to open host file via 9P");
@@ -370,7 +306,6 @@ mod tests {
         assert_eq!(&buf[..n], b"from host");
         fs.close(&fd).unwrap();
 
-        // List host directory through 9P.
         let fd = fs
             .open(
                 "/host_dir",

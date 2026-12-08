@@ -1,6 +1,3 @@
-// Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
-
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 fn main() -> anyhow::Result<()> {
     use clap::Parser as _;

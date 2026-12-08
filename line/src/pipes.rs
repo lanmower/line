@@ -1,8 +1,3 @@
-// Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
-
-//! Unidirectional communication channels
-
 use core::{
     num::NonZeroUsize,
     sync::atomic::{
@@ -31,21 +26,6 @@ use crate::{
     sync::{Mutex, RawSyncPrimitivesProvider},
 };
 
-/// Support for unidirectional communication channels.
-///
-/// # Why `Pipes` holds no `Line`
-///
-/// `Pipes` is a `GlobalState` field (`line_shim_linux`), so in a cross-process-fork guest its
-/// bytes are placed inline in the fixed-base shared kernel arena and are visible to every process
-/// of the fork family. A `Line<Platform>` handle is effectively an `Arc` pointer into ONE
-/// process's private heap: any copy stored here is a foreign, meaningless (or dangling) pointer in
-/// every other process. An earlier design kept one in a `Mutex` and had each process "rebind" it
-/// to its own before use, which is racy by construction -- another process can rebind between
-/// this process's rebind and its use, and even cloning the foreign handle dereferences another
-/// process's memory. That produced host `STATUS_ACCESS_VIOLATION`s inside
-/// `Descriptors::get_entry` (epoll on pipes, selkies) and inside a descriptor table's `Drop`.
-/// So every operation takes the CALLING process's own `Line` explicitly, and `Pipes` itself
-/// carries no process-relative state at all.
 pub struct Pipes<Platform: RawSyncPrimitivesProvider + TimeProvider> {
     _platform: core::marker::PhantomData<fn() -> Platform>,
 }
@@ -57,10 +37,6 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> Default for Pipes<Platf
 }
 
 impl<Platform: RawSyncPrimitivesProvider + TimeProvider> Pipes<Platform> {
-    /// Construct a new `Pipes` instance.
-    ///
-    /// This function is expected to only be invoked once per platform, as an initialization step,
-    /// and the created `Pipes` handle is expected to be shared across all usage over the system.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -68,19 +44,6 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> Pipes<Platform> {
         }
     }
 
-    /// Create a unidirectional communication channel for sending messages of (slices of) bytes.
-    ///
-    /// This function returns the sender and receiver halves respectively.
-    ///
-    /// `capacity` defines the maximum capacity of the channel, beyond which it will block or refuse to
-    /// write, depending on flags.
-    ///
-    /// `flags` sets up the initial flags for the channel.
-    ///
-    /// `atomic_slice_guarantee_size` (if provided) is the number of elements that are guaranteed to be
-    /// written atomically (i.e., not interleaved with other writes) if a slice of those many (or fewer)
-    /// elements are passed at once. Slices longer than this length have no guarantees on atomicity of
-    /// writes and might be interleaved with other writes.
     pub fn create_pipe(
         &self,
         line: &Line<Platform>,
@@ -98,31 +61,16 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> Pipes<Platform> {
         (sender, receiver)
     }
 
-    /// Close the pipe at `fd`.
-    ///
-    /// Future operations on the `fd` will start to return `ClosedFd` errors.
     pub fn close(
         &self,
         line: &Line<Platform>,
         fd: &PipeFd<Platform>,
     ) -> Result<(), errors::CloseError> {
         let removed = line.descriptor_table_mut().remove(fd);
-        // `unique` is the invariant that decides whether the guest on the other end gets EOF:
-        // only a unique entry is actually dropped here, and only that drop runs `WriteEnd::drop`.
-        // A `false` on what should be the last close means some other descriptor-table duplicate
-        // is still pinning this end open -- which presents to the guest as a `read()` that blocks
-        // forever, with nothing else to see. Worth a line.
         line_util_log::debug!(unique:% = removed.is_some(); "pipes: closed a pipe end");
-        // Shutdowns are taken care of automatically by the drop implementations
         Ok(())
     }
 
-    /// Read values in the pipe into `buf`, returning the number of elements read.
-    ///
-    /// See [`Self::create_pipe`] for details on blocking behavior.
-    ///
-    /// Note: currently, this function returns `Ok(0)` if the peer end has been shut down, this may
-    /// change in the future to an explicit "peer has shut down" error.
     pub fn read(
         &self,
         line: &Line<Platform>,
@@ -139,9 +87,6 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> Pipes<Platform> {
         p.read(cx, buf).map_err(From::from)
     }
 
-    /// Write the values in `buf` into the pipe, returning the number of elements written.
-    ///
-    /// See [`Self::create_pipe`] for details on blocking and atomicity of writes.
     pub fn write(
         &self,
         line: &Line<Platform>,
@@ -158,22 +103,6 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> Pipes<Platform> {
         p.write(cx, buf).map_err(From::from)
     }
 
-    /// Take a handle on the end at `fd` that is independent of the descriptor table.
-    ///
-    /// Every other read/write path here is keyed by a live [`PipeFd`], which is exactly right for
-    /// guest syscalls: pipe lifetime follows descriptors. It cannot serve a HOST-side bridge that
-    /// must outlive the guest's descriptor, though, and the cross-process `fork()` path needs
-    /// precisely that. A shell performing command substitution closes its own copy of the write
-    /// end immediately after forking -- that close is what eventually gives the reader EOF -- so
-    /// by the time the forked child is running there is no descriptor left in the parent to pump
-    /// the child's output through.
-    ///
-    /// This clones the same `Arc` the fd-keyed paths already clone before doing I/O (see
-    /// [`Self::read`]/[`Self::write`]), so it introduces no new sharing rule -- only a second way
-    /// to name an end. Lifetime semantics are unchanged and still correct: dropping the returned
-    /// handle drops its `Arc`, and `WriteEnd`'s own `Drop` shuts the end down and notifies the
-    /// peer with `HUP`. A host pump therefore signals EOF by dropping the handle when its child
-    /// exits, exactly as a guest signals it by closing the last descriptor.
     pub fn detach_end(
         &self,
         line: &Line<Platform>,
@@ -187,9 +116,6 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> Pipes<Platform> {
         Ok(DetachedPipeEnd { end })
     }
 
-    /// The number of bytes waiting to be read from the receiver end at `fd` (`FIONREAD`).
-    ///
-    /// A sender end reports `0`.
     pub fn readable_bytes(
         &self,
         line: &Line<Platform>,
@@ -202,7 +128,6 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> Pipes<Platform> {
         }
     }
 
-    /// Whether the provided FD points to a reader or a writer end.
     pub fn half_pipe_type(
         &self,
         line: &Line<Platform>,
@@ -215,7 +140,6 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> Pipes<Platform> {
         }
     }
 
-    /// Get the flags set on the pipe at `fd`.
     pub fn get_flags(
         &self,
         line: &Line<Platform>,
@@ -229,9 +153,6 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> Pipes<Platform> {
         Ok(Flags::from_oflags_truncate(oflags))
     }
 
-    /// Update the flags set on the pipe at `fd`.
-    ///
-    /// Specifically, sets the bits in the `mask` to `on`, leaving the others unchanged.
     pub fn update_flags(
         &self,
         line: &Line<Platform>,
@@ -247,7 +168,6 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> Pipes<Platform> {
         Ok(())
     }
 
-    /// Perform `f` with the [`IOPollable`] associated with the pipe at `fd`.
     pub fn with_iopollable<R>(
         &self,
         line: &Line<Platform>,
@@ -262,21 +182,11 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> Pipes<Platform> {
     }
 }
 
-/// One end of a pipe, held independently of any descriptor table entry.
-///
-/// Obtained from [`Pipes::detach_end`]; see that method for why this exists and why its lifetime
-/// semantics match the descriptor path exactly.
 pub struct DetachedPipeEnd<Platform: RawSyncPrimitivesProvider + TimeProvider> {
     end: PipeEnd<Platform>,
 }
 
 impl<Platform: RawSyncPrimitivesProvider + TimeProvider> DetachedPipeEnd<Platform> {
-    /// How many references to this pipe end are alive, this handle included.
-    ///
-    /// Diagnostic only. A host pump uses it to tell "I am the last owner, so dropping me will
-    /// shut the end down and give the peer EOF" from "a descriptor somewhere still holds this
-    /// end open", which are indistinguishable from the outside and produce very different
-    /// behaviour for the guest on the other side.
     #[must_use]
     pub fn strong_count(&self) -> usize {
         match &self.end {
@@ -285,7 +195,6 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> DetachedPipeEnd<Platfor
         }
     }
 
-    /// Stable identity of the underlying pipe end, shared by every handle to it.
     #[must_use]
     pub fn identity(&self) -> usize {
         match &self.end {
@@ -294,10 +203,6 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> DetachedPipeEnd<Platfor
         }
     }
 
-    /// Whether a read on this end can only ever return end-of-file: it is a receiver half with
-    /// every writer gone and nothing left buffered. Delivering that EOF to a second reader steals
-    /// no bytes, which is what lets a bridge release a child's copy of the end without waiting for
-    /// its sibling bridges.
     #[must_use]
     pub fn at_eof(&self) -> bool {
         match &self.end {
@@ -306,12 +211,6 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> DetachedPipeEnd<Platfor
         }
     }
 
-    /// How many bytes are waiting to be read from a receiver half (`FIONREAD`); `0` on a sender
-    /// half.
-    ///
-    /// Sampled twice, this is the only evidence available about whether the holder of a second
-    /// reference to this end is actually reading: a count that never moves means nobody is
-    /// draining it, whatever `strong_count` says about who still holds one.
     #[must_use]
     pub fn buffered_bytes(&self) -> usize {
         match &self.end {
@@ -320,15 +219,6 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> DetachedPipeEnd<Platfor
         }
     }
 
-    /// Whether every writer on the other end is gone, so that once the buffer is drained no read
-    /// can ever return anything but end-of-file.
-    ///
-    /// Deliberately NOT the same question as [`Self::at_eof`], which additionally requires the
-    /// buffer to be empty: "no writer is left" is the point at which a reader's fate is sealed and
-    /// the only remaining question is who gets the bytes still queued, while "nothing is queued
-    /// either" depends on when somebody reads them. A host pump forwarding a `fork()` child's
-    /// inherited read end must start draining at the former, not wait for the latter -- waiting for
-    /// an empty buffer it is itself the one that has to empty is a deadlock.
     #[must_use]
     pub fn peer_shutdown(&self) -> bool {
         match &self.end {
@@ -337,16 +227,6 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> DetachedPipeEnd<Platfor
         }
     }
 
-    /// Copy up to `buf.len()` bytes out of a receiver half WITHOUT consuming them, returning how
-    /// many were copied; `0` on a sender half.
-    ///
-    /// A `fork()` leaves parent and child reading from ONE queue, so a byte either of them takes
-    /// is gone for the other -- and line's cross-process child cannot share the queue, only
-    /// have bytes copied into it. Copying instead of draining is what lets that copy be a gift
-    /// rather than a theft: the parent's own read end still holds every byte it held before, so
-    /// forwarding to a child cannot empty a pipe the guest is still going to read (libuv's global
-    /// signal lock, a pipe holding one byte whose disappearance hangs the next locker, is the case
-    /// that made draining unsafe).
     #[must_use]
     pub fn peek(&self, buf: &mut [u8]) -> usize {
         match &self.end {
@@ -355,7 +235,6 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> DetachedPipeEnd<Platfor
         }
     }
 
-    /// Whether this is the sender half or the receiver half.
     #[must_use]
     pub fn half_pipe_type(&self) -> HalfPipeType {
         match &self.end {
@@ -364,8 +243,6 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> DetachedPipeEnd<Platfor
         }
     }
 
-    /// Read from this end. Fails with `NotForReading` on a sender half, matching
-    /// [`Pipes::read`].
     pub fn read(
         &self,
         cx: &WaitContext<'_, Platform>,
@@ -377,8 +254,6 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> DetachedPipeEnd<Platfor
         }
     }
 
-    /// Write into this end. Fails with `NotForWriting` on a receiver half, matching
-    /// [`Pipes::write`].
     pub fn write(
         &self,
         cx: &WaitContext<'_, Platform>,
@@ -391,7 +266,6 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> DetachedPipeEnd<Platfor
     }
 }
 
-/// Whether a particular pipe end is the sender half or the receiver half
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HalfPipeType {
     SenderHalf,
@@ -404,12 +278,9 @@ enum PipeEnd<Platform: RawSyncPrimitivesProvider + TimeProvider> {
 }
 
 bitflags::bitflags! {
-    /// Flags for controlling the pipe behaviors.
     #[repr(transparent)]
     #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
     pub struct Flags: u32 {
-        /// `NON_BLOCKING` impacts what happens when a full channel is written, or an empty channel
-        /// is read from. If set, the operations returns immediately with a `WouldBlock` error.
         const NON_BLOCKING = 0x1;
     }
 }
@@ -440,12 +311,10 @@ pub mod errors {
 
     use thiserror::Error;
 
-    /// Possible errors from [`Pipes::close`]
     #[non_exhaustive]
     #[derive(Error, Debug)]
     pub enum CloseError {}
 
-    /// Possible errors from [`Pipes::read`]
     #[non_exhaustive]
     #[derive(Error, Debug)]
     pub enum ReadError {
@@ -459,7 +328,6 @@ pub mod errors {
         WaitError(WaitError),
     }
 
-    /// Possible errors from [`Pipes::write`]
     #[non_exhaustive]
     #[derive(Error, Debug)]
     pub enum WriteError {
@@ -475,7 +343,6 @@ pub mod errors {
         WaitError(WaitError),
     }
 
-    /// Possible errors from functions that always succeed unless the descriptor is closed.
     #[derive(Error, Debug)]
     pub enum ClosedError {
         #[error("not an open file descriptor")]
@@ -509,12 +376,10 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider, T> EndPointer<Platform,
 
 macro_rules! common_functions_for_channel {
     () => {
-        /// Get the status flags for this channel
         fn get_status(&self) -> OFlags {
             OFlags::from_bits(self.status.load(Relaxed)).unwrap() & OFlags::STATUS_FLAGS_MASK
         }
 
-        /// Update the status flags for `mask` to `on`.
         fn set_status(&self, mask: OFlags, on: bool) {
             if on {
                 self.status.fetch_or(mask.bits(), Relaxed);
@@ -523,17 +388,14 @@ macro_rules! common_functions_for_channel {
             }
         }
 
-        /// Has this been shut down?
         fn is_shutdown(&self) -> bool {
             self.endpoint.is_shutdown()
         }
 
-        /// Shut this channel down.
         fn shutdown(&self) {
             self.endpoint.shutdown();
         }
 
-        /// Has the peer (i.e., other end) been shut down?
         fn is_peer_shutdown(&self) -> bool {
             if let Some(peer) = self.peer.upgrade() {
                 peer.endpoint.is_shutdown()
@@ -544,17 +406,13 @@ macro_rules! common_functions_for_channel {
     };
 }
 
-/// The "writer" (aka producer or transmit) side of a pipe
 struct WriteEnd<Platform: RawSyncPrimitivesProvider + TimeProvider, T> {
     endpoint: EndPointer<Platform, HeapProd<T>>,
     peer: Weak<ReadEnd<Platform, T>>,
-    /// File status flags (see [`OFlags::STATUS_FLAGS_MASK`])
     status: AtomicU32,
-    /// Slice length that is guaranteed to be an atomic write (i.e., non-interleaved).
     atomic_slice_guarantee_size: usize,
 }
 
-/// Potential errors when writing or reading from a pipe
 #[derive(Error, Debug)]
 #[non_exhaustive]
 enum PipeError {
@@ -629,7 +487,6 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider, T> WriteEnd<Platform, T
             let mut rb = self.endpoint.rb.lock();
             let total_size = buf.len();
             if rb.vacant_len() < total_size && total_size <= self.atomic_slice_guarantee_size {
-                // No sufficient space for an atomic write
                 0
             } else {
                 rb.push_slice(buf)
@@ -645,9 +502,6 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider, T> WriteEnd<Platform, T
         }
     }
 
-    /// Write the values in `buf` into the pipe, returning the number of elements written.
-    ///
-    /// See [`new_pipe`] for details on blocking and atomicity of writes.
     fn write(&self, cx: &WaitContext<'_, Platform>, buf: &[T]) -> Result<usize, PipeError>
     where
         T: Copy,
@@ -689,14 +543,11 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider, T> Drop for WriteEnd<Pl
         self.shutdown();
 
         if let Some(peer) = self.peer.upgrade() {
-            // when reading from a channel such as a pipe or a stream socket, this event
-            // merely indicates that the peer closed its end of the channel.
             peer.endpoint.pollee.notify_observers(Events::HUP);
         }
     }
 }
 
-/// The "reader" (aka consumer or receive) side of a pipe
 struct ReadEnd<Platform: RawSyncPrimitivesProvider + TimeProvider, T> {
     endpoint: EndPointer<Platform, HeapCons<T>>,
     peer: Weak<WriteEnd<Platform, T>>,
@@ -715,14 +566,6 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider, T> IOPollable for ReadE
         if peer_shutdown {
             events |= Events::HUP;
         }
-        // Real Linux's pipe read side (`fs/pipe.c`'s `pipe_poll`) reports `EPOLLIN` once the
-        // write end has closed even when the ring buffer is already empty, not just `EPOLLHUP`
-        // alone: a `read()` on this fd will not block anymore -- it returns `0` (EOF)
-        // immediately -- so `EPOLLIN`'s own contract ("a `read()` will not block") already holds.
-        // libuv's stream-close machinery (`uv__stream_io`) relies on seeing `POLLIN` to issue the
-        // final zero-byte `read()` that observes EOF and completes the stream's `close` sequence;
-        // reporting `HUP` alone left that final `read()` never issued, so `child_process.spawn()`
-        // with piped stdio got a correct `exit` event but never a `close` event, hanging forever.
         if !self.is_shutdown() && (!rb.is_empty() || peer_shutdown) {
             events |= Events::IN;
         }
@@ -758,19 +601,12 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider, T> ReadEnd<Platform, T>
             Ok(read_len)
         } else {
             if self.is_peer_shutdown() {
-                // Note: we need to read again to ensure no data sent between `pop_slice`
-                // and `is_peer_shutdown` are lost.
                 return Ok(self.endpoint.rb.lock().pop_slice(buf));
             }
             Err(TryOpError::TryAgain)
         }
     }
 
-    /// Copy up to `buf.len()` values out of the pipe WITHOUT consuming them, returning how many
-    /// were copied.
-    ///
-    /// Same bytes a [`Self::read`] would return, left in place for whoever reads them next. See
-    /// [`DetachedPipeEnd::peek`] for why a `fork()` bridge needs the copy and not the read.
     fn peek(&self, buf: &mut [T]) -> usize
     where
         T: Copy,
@@ -781,9 +617,6 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider, T> ReadEnd<Platform, T>
         self.endpoint.rb.lock().peek_slice(buf)
     }
 
-    /// Read values in the pipe into `buf`, returning the number of elements read.
-    ///
-    /// See [`new_pipe`] for details on blocking behavior.
     fn read(&self, cx: &WaitContext<'_, Platform>, buf: &mut [T]) -> Result<usize, PipeError>
     where
         T: Copy,
@@ -807,27 +640,11 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider, T> Drop for ReadEnd<Pla
         self.shutdown();
 
         if let Some(peer) = self.peer.upgrade() {
-            // This bit is also set for a file descriptor referring to the write end
-            // of a pipe when the read end has been closed.
             peer.endpoint.pollee.notify_observers(Events::ERR);
         }
     }
 }
 
-/// Create a unidirectional communication channel for sending messages of (slices of) type `T`.
-///
-/// This function returns the sender and receiver halves.
-///
-/// `capacity` defines the maximum capacity of the channel, beyond which it will block or refuse to
-/// write, depending on flags.
-///
-/// `flags` sets up the initial flags for the channel. An important flag is `OFlags::NONBLOCK` which
-/// impacts what happens when the channel is full, and an attempt is made to write to it.
-///
-/// `atomic_slice_guarantee_size` (if provided) is the number of elements that are guaranteed to be
-/// written atomically (i.e., not interleaved with other writes) if a slice of those many (or fewer)
-/// elements are passed at once. Slices longer than this length have no guarantees on atomicity of
-/// writes and might be interleaved with other writes.
 #[expect(
     clippy::type_complexity,
     reason = "clippy believes this result type to be complex, but factoring it out into a type def would not help readability in any way"
@@ -840,7 +657,6 @@ fn new_pipe<Platform: RawSyncPrimitivesProvider + TimeProvider, T>(
     let rb: HeapRb<T> = HeapRb::new(capacity);
     let (rb_prod, rb_cons) = rb.split();
 
-    // Create the producer and consumer, and set up cyclic references.
     let mut producer = Arc::new(WriteEnd::new(
         rb_prod,
         flags,
@@ -928,10 +744,7 @@ mod tests {
                         Ok(n) => {
                             i += n;
                         }
-                        Err(WriteError::WouldBlock) => {
-                            // busy wait
-                            // TODO: use poll rather than busy wait
-                        }
+                        Err(WriteError::WouldBlock) => {}
                         Err(e) => {
                             panic!("Error writing to channel: {e:?}");
                         }
@@ -956,10 +769,7 @@ mod tests {
                         }
                         i += n;
                     }
-                    Err(ReadError::WouldBlock) => {
-                        // busy wait
-                        // TODO: use poll rather than busy wait
-                    }
+                    Err(ReadError::WouldBlock) => {}
                     Err(e) => {
                         panic!("Error reading from channel: {e:?}");
                     }

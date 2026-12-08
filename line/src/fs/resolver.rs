@@ -1,8 +1,3 @@
-// Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
-
-//! The path-management/permissions/... layer, that sits above [`super::backend`].
-
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -24,14 +19,6 @@ use super::{
     },
 };
 
-/// The north-facing filesystem entry point, generic over a [`Backend`](super::backend::Backend).
-///
-/// The resolver _itself_ maintains no state; all state is maintained either by the backend or the
-/// [`Context`]. The user may choose to store the [`Context`] as they wish.
-// NOTE(jayb): the `Context` separation is in preparation for multi-process support; specifically,
-// each guest process would have their own `Context` but would share the resolver. Currently, since
-// we are using the `FileSystem` trait for migration, the interfaces do not show the full actual
-// separated context support (yet!). Nonetheless, future changes will separate this out.
 pub struct Resolver<
     Platform: sync::RawSyncPrimitivesProvider,
     Backend: super::backend::Backend + 'static,
@@ -43,7 +30,6 @@ pub struct Resolver<
 impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'static>
     Resolver<Platform, Backend>
 {
-    /// Construct a new resolver over a `backend`.
     #[must_use]
     pub fn new(line: &Line<Platform>, backend: Backend) -> Self {
         Self {
@@ -53,19 +39,13 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
     }
 }
 
-/// Per-call resolution context.  The user may hold and mutate this as they wish.
 #[derive(Clone, Debug)]
 pub struct Context {
-    /// Current working directory.
-    ///
-    /// An empty list is equivalent to `/`. Guaranteed to never have `.` or `..`.
     cwd: Vec<String>,
-    /// Effective user for permission checks.
     user_info: UserInfo,
 }
 
 impl Context {
-    /// A new default context, anchored at `/` for a non-root user.
     pub fn new() -> Context {
         Self {
             cwd: vec![],
@@ -76,11 +56,6 @@ impl Context {
         }
     }
 
-    /// Resolve `path` against the current context.
-    // XXX(jayb): if/when we support chroot, we might need to tweak this to not allow "escaping"
-    // outside the chrooted part.
-    // XXX(jayb): since we are migrating all resolution into the resolver, we probably don't need
-    // `Arg` anymore, so could get rid of it in the future.
     fn resolve(&self, path: impl Arg) -> Result<ResolvedPath, PathError> {
         let mut components = if path.as_rust_str()?.starts_with('/') {
             vec![]
@@ -101,7 +76,6 @@ impl Context {
         Ok(ResolvedPath { components })
     }
 
-    /// The identity to check against: the shim's per-process one when set.
     fn acting_user(&self) -> UserInfo {
         super::ident::get().unwrap_or(self.user_info)
     }
@@ -157,25 +131,14 @@ impl Default for Context {
     }
 }
 
-/// Whether a path walk must resolve a symlink sitting in its FINAL position.
-///
-/// `open`/`lstat` decide for themselves (`O_NOFOLLOW`, `lstat`'s whole purpose); a walk to a
-/// containing directory has no choice, since its own last component is an intermediate component
-/// of the path the caller named: see gm mutable `resolver-followfinal-enum-rationale`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FollowFinal {
-    /// Resolve a final-position symlink and keep walking (a walk to a directory).
     Yes,
-    /// Stop at the final component and let the caller decide (a walk to a leaf).
     No,
 }
 
-/// Hop bound for intermediate AND final symlink components, reported as
-/// `PathError::TooManySymlinkHops` (`ELOOP`); stricter than `in_mem`'s intermediate bound of 40.
-/// See gm mutable `resolver-max-symlink-hops-bound`.
 const MAX_SYMLINK_HOPS: u32 = 8;
 
-/// Absolute normalized path, must only be created from [`Context::resolve`].
 struct ResolvedPath {
     components: Vec<String>,
 }
@@ -200,8 +163,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
         context: &Context,
         path: &'a ResolvedPath,
     ) -> Result<Option<(WalkingDirHandle<'_>, &'a str)>, WalkError> {
-        // A walking handle, not an owned one, so "walk parent + mutate child" stays atomic: see gm
-        // mutable `resolver-parentdirandname-returns-walking-handle`.
         let Some((parent_components, name)) = path.parent_and_name() else {
             return Ok(None);
         };
@@ -235,7 +196,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
         #[cfg(debug_assertions)] absolute_components: &[&str],
     ) -> Result<WalkingDirHandle<'a>, WalkError> {
         if components.is_empty() {
-            // TODO(jayb): Decide whether empty walks from a non-root handle need permission checks.
             return Ok(from);
         }
 
@@ -245,8 +205,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
             components,
             #[cfg(debug_assertions)]
             absolute_components,
-            // Unfollowed, a final-position symlink made `lstat` fail with `ENOTDIR` on any usrmerge
-            // `/lib -> usr/lib` layout: see gm mutable `resolver-walktodirectory-usrmerge-enotdir`.
             FollowFinal::Yes,
         )?;
 
@@ -259,8 +217,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
                 Err(WalkError::PathError(PathError::ComponentNotADirectory))
             }
             WalkStopReason::Continue => {
-                // TODO(jayb): Continue walking from `outcome.last` once partial backend walks are
-                // supported by the resolver.
                 unimplemented!("partial backend walks are not supported yet")
             }
         }
@@ -284,19 +240,9 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
         )
     }
 
-    /// Walk `components` from the backend root, transparently following a symlink in an
-    /// *intermediate* (non-final) position -- e.g. Alpine's usrmerge `/lib -> usr/lib` -- up to
-    /// [`MAX_SYMLINK_HOPS`] times. A symlink at the requested *final* component is followed only
-    /// when `follow_final_component` is [`FollowFinal::Yes`].
-    ///
-    /// Returns the final [`WalkOutcome`] plus how many of the *originally requested* `components`
-    /// were consumed, which after a symlink hop no longer corresponds to `outcome.components`.
-    /// See gm mutable `resolver-walkpathfollowingsymlinks-doc-false-paragraph`.
     fn walk_path_following_symlinks<'a>(
         &'a self,
         context: &Context,
-        // Unused: every hop restarts from `self.backend.root()`, a `WalkingDirHandle` not being
-        // rewindable. Retained so the signature still documents the walk as root-relative.
         _from: WalkingDirHandle<'a>,
         components: &[&str],
         #[cfg(debug_assertions)] absolute_components: &[&str],
@@ -323,13 +269,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
                 && walked + 1 == current.len()
                 && follow_final_component == FollowFinal::No;
             if outcome.stop_reason == WalkStopReason::CompleteDirectory || is_final_component_stop {
-                // `consumed` must index the caller's ORIGINAL `components`: `open` indexes that
-                // array with it.
-                // Under `FollowFinal::No` a symlink hop rewrites only a non-final prefix.
-                // Never derive it from `current.len()`: non-monotonic across hops, it underflowed.
-                // Under `FollowFinal::Yes` a success is always a complete walk, as
-                // `walk_to_directory` asserts.
-                // See gm mutable `resolver-consumed-count-four-constraints`.
                 let consumed = if is_final_component_stop {
                     original_len - 1
                 } else {
@@ -338,8 +277,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
                 return Ok((outcome, consumed));
             }
 
-            // `read_link_at` consumes `outcome.last`, so `outcome` must be finished with first:
-            // see gm mutable `resolver-readlinkat-consumes-walkinghandle`.
             let symlink_component = current[walked];
             let Some(target) = self
                 .backend
@@ -408,7 +345,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
     }
 }
 
-/// Migration shim: one shared default context, until per-process [`Context`]s are separated out.
 fn default_context_pre_context_management_changes() -> Context {
     Context::new()
 }
@@ -430,19 +366,13 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
             .union(OFlags::NOFOLLOW)
             .union(OFlags::APPEND)
             .union(OFlags::PATH)
-            // Pure hint; its absence killed a live XFCE session with `not implemented:
-            // OFlags(NOATIME)`: see gm mutable `resolver-open-unlisted-oflag-einval-not-panic`.
             .union(OFlags::NOATIME)
-            // I/O-behaviour hints: they say HOW to do the I/O, not WHAT to open.
             .union(OFlags::DSYNC)
             .union(OFlags::SYNC)
             .union(OFlags::DIRECT)
             .union(OFlags::ASYNC)
             .union(OFlags::CLOEXEC);
 
-        // An unlisted flag is REPORTED (`EINVAL`), never fatal: the old `unimplemented!` panicked
-        // the HOST, taking down every guest in the runner, not just the one that opened the file.
-        // See gm mutable `resolver-open-unlisted-oflag-einval-not-panic`.
         if flags.intersects(CURRENTLY_SUPPORTED_OFLAGS.complement()) {
             line_util_log::warn!(flags:? = flags; "open: unsupported open flag(s)");
             return Err(OpenError::PathError(PathError::InvalidPathname));
@@ -478,9 +408,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
             ));
         }
 
-        // Real `open()` without `O_NOFOLLOW` opens a symlink's TARGET: a container rootfs fanning
-        // `/bin/sh -> /bin/busybox` could not launch its shell (`ENOTDIR`). See gm mutable
-        // `resolver-open-follows-final-symlink-busybox`.
         let follow_final_symlink = !flags.contains(OFlags::NOFOLLOW);
         let mut components: Vec<String> = path.components.into_iter().collect();
         for _ in 0..MAX_SYMLINK_HOPS {
@@ -506,8 +433,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
                     if outcome.stop_reason == WalkStopReason::StoppedAtNonDirectory =>
                 {
                     let name = component_refs[walked];
-                    // `read_link_at` consumes `outcome.last`; the non-symlink path re-walks for a
-                    // fresh handle. See gm mutable `resolver-readlinkat-consumes-walkinghandle`.
                     let link_target = if follow_final_symlink {
                         self.backend.read_link_at(outcome.last, name).ok().flatten()
                     } else {
@@ -558,8 +483,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
                             WalkError::Io => OpenError::Io,
                             WalkError::PathError(error) => error.into(),
                         })?;
-                    // TODO(jayb): Reject O_CREAT | O_EXCL before invoking the backend, so open-time
-                    // side effects like truncation cannot happen before AlreadyExists is returned.
                     let file = self.backend.open_file_at(outcome.last, name, flags)?;
                     if flags.contains(OFlags::CREAT) && flags.contains(OFlags::EXCL) {
                         return Err(OpenError::AlreadyExists);
@@ -575,7 +498,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
                     return Ok(insert(OwnedHandle::File(file.item), seek_behavior));
                 }
                 Ok(_) => {
-                    // `walk_path` validates stop reasons before returning.
                     unreachable!()
                 }
                 Err(WalkError::PathError(PathError::NoSuchFileOrDirectory))
@@ -637,9 +559,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
             .entry_handle(fd)
             .ok_or(ReadError::ClosedFd)?;
         let mut entry = entry.get_entry_mut();
-        // XXX(jayb): This over-holds the descriptor-entry lock across backend I/O. We need a
-        // smaller per-open-file-description primitive for position/append serialization, so the
-        // descriptor entry can be unlocked before potentially blocking backend calls.
         let file = match &entry.entry.handle {
             OwnedHandle::File(file) => file,
             OwnedHandle::Dir(_) => return Err(ReadError::NotAFile),
@@ -675,9 +594,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
             .entry_handle(fd)
             .ok_or(WriteError::ClosedFd)?;
         let mut entry = entry.get_entry_mut();
-        // XXX(jayb): This over-holds the descriptor-entry lock across backend I/O. We need a
-        // smaller per-open-file-description primitive for position/append serialization, so the
-        // descriptor entry can be unlocked before potentially blocking backend calls.
         let file = match &entry.entry.handle {
             OwnedHandle::File(file) => file,
             OwnedHandle::Dir(_) => return Err(WriteError::NotAFile),
@@ -744,8 +660,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
                 let new_position = base
                     .checked_add_signed(offset)
                     .ok_or(SeekError::InvalidOffset)?;
-                // TODO(jayb): Linux allows regular files to seek past EOF, while some backends or
-                // file types may not. Model that distinction instead of using one resolver rule.
                 if new_position > file_len {
                     return Err(SeekError::InvalidOffset);
                 }
@@ -798,9 +712,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
         let entry = entry.get_entry_mut();
         let file = match &entry.entry.handle {
             OwnedHandle::File(file) => file,
-            // `Backend::chmod` is scoped to `FileHandle`; the only real `fchmod` caller (wlroots'
-            // shm-file dance) never targets a directory fd, so this stays a hard error. See gm
-            // mutable `resolver-chmodfd-filehandle-only-wlroots`.
             OwnedHandle::Dir(_) => return Err(ChmodError::Io),
         };
         self.backend.chmod(file, mode)
@@ -816,7 +727,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
                     WalkError::PathError(error) => error.into(),
                 })?
         else {
-            // TODO(jayb): Add backend support for mutating the root directory itself.
             unimplemented!("chmod root directory")
         };
         let parent = self.owned_parent_dir(parent).map_err(|error| match error {
@@ -841,7 +751,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
                     WalkError::PathError(error) => error.into(),
                 })?
         else {
-            // TODO(jayb): Add backend support for mutating the root directory itself.
             unimplemented!("chown root directory")
         };
         let parent = self.owned_parent_dir(parent).map_err(|error| match error {
@@ -866,7 +775,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
                     WalkError::PathError(error) => error.into(),
                 })?
         else {
-            // TODO(jayb): Add backend support for mutating the root directory itself.
             unimplemented!("set_times root directory")
         };
         let parent = self.owned_parent_dir(parent).map_err(|error| match error {
@@ -896,29 +804,21 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
     }
 
     fn rename(&self, from: impl Arg, to: impl Arg) -> Result<(), RenameError> {
-        // No `Backend::rename_at`: every `Resolver<Composer>` mount is read-only (`tar_ro`) or a
-        // device backend; `apk`'s atomic temp-file rename goes via `in_mem`. See gm mutable
-        // `resolver-composer-mounts-are-readonly`.
         let _ = (from, to);
         Err(RenameError::ReadOnlyFileSystem)
     }
 
     fn link(&self, oldpath: impl Arg, newpath: impl Arg) -> Result<(), LinkError> {
-        // Same rationale as `rename` above.
         let _ = (oldpath, newpath);
         Err(LinkError::ReadOnlyFileSystem)
     }
 
     fn symlink(&self, target: impl Arg, linkpath: impl Arg) -> Result<(), SymlinkError> {
-        // Same rationale as `rename` above.
         let _ = (target, linkpath);
         Err(SymlinkError::ReadOnlyFileSystem)
     }
 
     fn read_link(&self, path: impl Arg) -> Result<String, ReadLinkError> {
-        // Backends carry real symlinks (`Backend::read_link_at`, for intermediate-component
-        // usrmerge `/lib -> usr/lib`) even though *creating* one above is unsupported. See gm
-        // mutable `resolver-composer-mounts-are-readonly`.
         let context = default_context_pre_context_management_changes();
         let path = context.resolve(path)?;
         let Some((parent, name)) =
@@ -928,7 +828,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
                     WalkError::PathError(error) => error.into(),
                 })?
         else {
-            // The root itself was requested; it is always a directory, never a symlink.
             return Err(ReadLinkError::NotASymlink);
         };
         match self.backend.read_link_at(parent, name) {
@@ -1000,7 +899,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
         };
 
         let mut entries = Vec::new();
-        // TODO(jayb): Fill in inode info for synthesized dot entries.
         entries.push(super::DirEntry {
             name: String::from("."),
             file_type: FileType::Directory,
@@ -1033,9 +931,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
     }
 
     fn symlink_metadata(&self, path: impl Arg) -> Result<super::FileStatus, FileStatusError> {
-        // `read_link_at` must run BEFORE any `open()`/`file_status`, which always follow a
-        // final-component symlink and so report `ENOENT` for a dangling one. See gm mutable
-        // `resolver-symlinkmetadata-readlink-before-open`.
         let context = default_context_pre_context_management_changes();
         let resolved = context.resolve(path)?;
         let Some((parent, name)) =
@@ -1045,14 +940,10 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
                     WalkError::PathError(error) => error.into(),
                 })?
         else {
-            // The root itself was requested; it is always a directory, never a symlink.
             return self.file_status("/");
         };
         match self.backend.read_link_at(parent, name) {
             Ok(Some(target)) => {
-                // A symlink has no independent owner/timestamps/block size, so the containing
-                // directory's status stands in: see gm mutable
-                // `resolver-symlinkmetadata-readlink-before-open`.
                 let Some((parent_components, _)) = resolved.parent_and_name() else {
                     unreachable!("a symlink can never be the root");
                 };
@@ -1106,7 +997,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
     }
 }
 
-/// A file or a directory handle
 enum OwnedHandle {
     File(FileHandle),
     Dir(DirHandle),

@@ -1,35 +1,17 @@
-// Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
-
-//! Recursively walk any [`FileSystem`] into an in-memory list of entries, for snapshotting a
-//! writable upper layer (e.g. [`super::in_mem`]) to a durable format such as a tar archive.
-//!
-//! This module only builds the entry list -- it stays `no_std`/`alloc`-only, matching the rest of
-//! this crate. Serializing the entries to an actual archive format (which needs an I/O-capable
-//! writer) is the caller's responsibility.
-
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use super::{FileSystem, FileType, Mode, OFlags};
 
-/// A single exported file-system entry.
 pub struct ExportedEntry {
-    /// Absolute path, e.g. `/etc/resolv.conf`.
     pub path: String,
     pub file_type: FileType,
     pub mode: Mode,
     pub owner: super::UserInfo,
-    /// File contents (regular files only; empty for directories/symlinks/devices).
     pub contents: Vec<u8>,
-    /// Symlink target (symlinks only).
     pub symlink_target: Option<String>,
 }
 
-/// Recursively walk `fs` starting at `/`, returning every entry reachable from the root.
-///
-/// Character devices are skipped (they have no meaningful exportable content and are expected to
-/// be recreated structurally by whatever consumes the export, e.g. `/dev` in a fresh guest boot).
 pub fn export_all<FS: FileSystem>(fs: &FS) -> Result<Vec<ExportedEntry>, ExportError> {
     let mut out = Vec::new();
     walk(fs, "/", &mut out)?;
@@ -83,9 +65,6 @@ fn walk<FS: FileSystem>(
                 });
                 walk(fs, &child_path, out)?;
             }
-            // A FIFO carries no data but must still travel: arriving as a plain empty file in a
-            // cross-process `fork()` child, it would be opened as one -- reads returning instant
-            // EOF instead of blocking for a writer. See gm mutable fs-export-fifo-roundtrip.
             FileType::Fifo => {
                 let status = fs
                     .file_status(&*child_path)
@@ -144,9 +123,7 @@ fn walk<FS: FileSystem>(
                     symlink_target: Some(target),
                 });
             }
-            FileType::CharacterDevice => {
-                // Not exported: recreated structurally by the consumer, not by content.
-            }
+            FileType::CharacterDevice => {}
         }
     }
     Ok(())

@@ -1,16 +1,3 @@
-// Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
-
-//! `inotify`: change notifications for files and directories.
-//!
-//! An instance is an ordinary pipe. The guest holds the read end and reads packed
-//! `struct inotify_event` records from it; the kernel side keeps the write end, as a handle
-//! independent of any one process's descriptor table, in a registry every process shares. The
-//! file-system syscalls (`create`, `write`, `unlink`, `rename`, ...) call
-//! [`Task::inotify_notify`], which appends a record to each instance that watches the path or its
-//! parent directory. Everything a guest can change goes through those syscalls, so no host file
-//! system needs watching.
-
 use alloc::{collections::BTreeMap, string::String, vec::Vec};
 use core::ffi::c_char;
 use core::sync::atomic::Ordering;
@@ -40,10 +27,8 @@ const IN_MASK_CREATE: u32 = 0x1000_0000;
 const IN_MASK_ADD: u32 = 0x2000_0000;
 pub(crate) const IN_ISDIR: u32 = 0x4000_0000;
 const IN_ONESHOT: u32 = 0x8000_0000;
-/// The event bits a watch can ask for.
 const IN_ALL_EVENTS: u32 = 0x0000_0FFF;
 
-/// Bytes in one event record's fixed header (`wd`, `mask`, `cookie`, `len`).
 const EVENT_HEADER: usize = 16;
 
 pub(crate) struct InotifyWatch {
@@ -58,14 +43,11 @@ pub(crate) struct InotifyInstance<Platform: ShimPlatform> {
     next_wd: i32,
 }
 
-/// Instance id -> instance, shared by every process.
 pub(crate) type InotifyRegistry<Platform> = BTreeMap<u32, InotifyInstance<Platform>>;
 
-/// Entry metadata on the guest-visible read end, naming its instance.
 #[derive(Clone, Copy)]
 pub(crate) struct InotifyId(u32);
 
-/// Entry metadata on a `pidfd_open` read end, naming the child it watches.
 #[derive(Clone, Copy)]
 pub(crate) struct PidfdTarget(i32);
 
@@ -75,7 +57,6 @@ fn event_record(wd: i32, mask: u32, cookie: u32, name: Option<&str>) -> Vec<u8> 
     out.extend_from_slice(&wd.to_ne_bytes());
     out.extend_from_slice(&mask.to_ne_bytes());
     out.extend_from_slice(&cookie.to_ne_bytes());
-    // `name_len` is one directory entry's name plus padding, far below `u32::MAX` (Linux caps names at 255 bytes).
     #[allow(clippy::cast_possible_truncation)]
     out.extend_from_slice(&(name_len as u32).to_ne_bytes());
     if let Some(name) = name {
@@ -92,7 +73,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
             return Err(Errno::EINVAL);
         }
         let pipe = self.global.create_linux_pipe(flags)?;
-        // Event delivery must never block a file-system syscall, whatever the guest's own end does.
         let _ = self
             .global
             .pipes()
@@ -131,16 +111,12 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         }
     }
 
-    /// Whether `raw_fd` is an inotify descriptor. An instance is fed by this process's own file
-    /// system syscalls, so a cross-process fork child has nothing to receive on its copy and must
-    /// not be given a pump for it.
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     pub(crate) fn raw_fd_is_inotify(&self, raw_fd: usize) -> bool {
         self.inotify_instance_of(i32::try_from(raw_fd).unwrap_or(-1))
             .is_ok()
     }
 
-    /// The instance id behind `fd`, or `EINVAL` when `fd` is not an inotify descriptor.
     fn inotify_instance_of(&self, fd: i32) -> Result<u32, Errno> {
         let raw = usize::try_from(fd).map_err(|_| Errno::EBADF)?;
         let files = self.files.borrow();
@@ -183,7 +159,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
             .map_err(|_| Errno::EINVAL)?
             .trim_end_matches('/');
         let abs = if abs.is_empty() { "/" } else { abs };
-        // The path must exist (and be a directory under `IN_ONLYDIR`).
         let status = self
             .files
             .borrow()
@@ -232,12 +207,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         Ok(())
     }
 
-    /// Tells every instance watching `path` (or its parent directory) that `event` happened to
-    /// it. `path` is absolute and normalized; `is_dir` marks the subject a directory.
-    ///
-    /// `event` is one of the `IN_*` event bits. Watches on the parent see it with the entry's
-    /// name; a watch on the path itself sees it without a name, with deletion and rename mapped to
-    /// their `*_SELF` forms.
     pub(crate) fn inotify_notify(&self, path: &str, event: u32, is_dir: bool, cookie: u32) {
         if self.global.inotify_watching.load(Ordering::Relaxed) == 0 {
             return;
@@ -293,7 +262,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
                         break;
                     }
                     Err(_) => {
-                        // The guest closed its end: nothing will ever read this instance again.
                         dead.push(*id);
                         break;
                     }
@@ -311,13 +279,11 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
 }
 
 impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
-    /// Whether any inotify watch exists: file-system syscalls skip all event work when not.
     #[inline]
     pub(crate) fn inotify_is_watching(&self) -> bool {
         self.global.inotify_watching.load(Ordering::Relaxed) != 0
     }
 
-    /// [`Self::inotify_notify`] for an absolute path held as a C string.
     pub(crate) fn inotify_path(&self, path: &core::ffi::CStr, event: u32, is_dir: bool) {
         if !self.inotify_is_watching() {
             return;
@@ -327,7 +293,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         }
     }
 
-    /// [`Self::inotify_notify`] for the file behind the open descriptor `raw_fd`.
     pub(crate) fn inotify_fd(&self, raw_fd: usize, event: u32) {
         if !self.inotify_is_watching() {
             return;
@@ -338,23 +303,16 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         }
     }
 
-    /// A fresh cookie pairing the two halves of one rename.
     pub(crate) fn inotify_cookie() -> u32 {
         static NEXT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
         NEXT.fetch_add(1, Ordering::Relaxed)
     }
 }
 
-/// `IN_EXCL_UNLINK` and `IN_DONT_FOLLOW` change only which events an already-unlinked or
-/// symlinked target produces; neither is modelled, both are accepted.
 #[allow(dead_code, reason = "documented no-op flags")]
 const _ACCEPTED_FLAGS: u32 = IN_EXCL_UNLINK | IN_DONT_FOLLOW;
 
 impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
-    /// `pidfd_open(2)` for a child this process forked: a pipe read end that becomes readable
-    /// (one byte, then EOF) when the child exits, which is what poll/epoll on a pidfd observe.
-    /// Any other pid answers `ENOSYS`, which callers (glib) already treat as "no pidfd support" and
-    /// fall back to `SIGCHLD`.
     pub(crate) fn sys_pidfd_open(&self, pid: i32, flags: u32) -> Result<u32, Errno> {
         const PIDFD_NONBLOCK: u32 = 0x800;
         if pid <= 0 || flags & !PIDFD_NONBLOCK != 0 {
@@ -397,7 +355,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         }
     }
 
-    /// The child pid a pidfd names (`waitid(P_PIDFD, fd, ...)`), or `EBADF`/`EINVAL`.
     pub(crate) fn pidfd_target(&self, fd: i32) -> Result<i32, Errno> {
         let raw = usize::try_from(fd).map_err(|_| Errno::EBADF)?;
         let files = self.files.borrow();

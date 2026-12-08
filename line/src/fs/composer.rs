@@ -1,8 +1,3 @@
-// Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
-
-//! Support for composing [`Backend`]s by mounting them.
-
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -22,38 +17,29 @@ use super::{DirEntry, FileStatus, FileType, Mode, NodeInfo, OFlags, Timestamp, U
 use crate::path::Arg;
 use thiserror::Error;
 
-// XXX(jayb): consider removing this via a runtime reserved device ID?
 const VIRTUAL_DIR_DEVICE_ID: u64 = 0x436f_6d70;
 
-/// A [`Backend`] composed from mounted [`Backend`]s at various paths.
 pub struct Composer {
     mounts: Vec<Mount>,
-    // TODO(jayb): We have these to account for `/mnt` in something like mounting `/mnt/foo`; I am
-    // not certain this is the best design (maybe we should have something _explicitly_ make
-    // `/mnt`), but for now, this is the design I've chosen.
     virtual_dirs: Vec<VirtualDir>,
 }
 
-/// A [`Composer`] builder.
 pub struct ComposerBuilder {
     mounts: Vec<(Option<String>, Box<dyn Backend>)>,
     next_backend_device_id: u64,
 }
 
-/// A mounted backend.
 struct Mount {
     path: Vec<String>,
     backend: Box<dyn Backend>,
 }
 
-/// Synthetic directory needed to connect mount points.
 #[derive(Clone)]
 struct VirtualDir {
     path: Vec<String>,
     node_info: NodeInfo,
 }
 
-/// Composer construction errors.
 #[derive(Error, Debug, Clone, PartialEq, Eq)]
 pub enum BuildError {
     #[error("composer must have at least one mount")]
@@ -65,7 +51,6 @@ pub enum BuildError {
 }
 
 impl Composer {
-    /// Start building an empty composer.
     #[must_use]
     pub fn builder() -> ComposerBuilder {
         ComposerBuilder {
@@ -76,7 +61,6 @@ impl Composer {
 }
 
 impl ComposerBuilder {
-    /// Add a backend mounted at `path`.
     #[must_use]
     pub fn mount<B: Backend>(
         mut self,
@@ -84,7 +68,6 @@ impl ComposerBuilder {
         backend: impl FnOnce(InodeAllocator) -> B,
     ) -> Self {
         let backend_device_id = self.next_backend_device_id;
-        // TODO(jayb): Decide whether we need a fallible version of closure-based mount.
         let backend = backend(InodeAllocator::for_device(backend_device_id));
         self.mounts
             .push((path.as_rust_str().map(Into::into).ok(), Box::new(backend)));
@@ -92,7 +75,6 @@ impl ComposerBuilder {
         self
     }
 
-    /// Validate mount paths and finalize the composer.
     pub fn build(self) -> Result<Composer, BuildError> {
         if self.mounts.is_empty() {
             return Err(BuildError::NoMounts);
@@ -118,7 +100,6 @@ impl ComposerBuilder {
                 return Err(BuildError::InvalidMountPath);
             }
             if raw != format!("/{}", path.join("/")) {
-                // Just confirming that it is absolute + canonical
                 return Err(BuildError::InvalidMountPath);
             }
             paths.push(path.clone());
@@ -134,8 +115,6 @@ impl ComposerBuilder {
             return Err(BuildError::DuplicateMountPath);
         }
 
-        // TODO(jayb): Decide whether mounting a deep path should implicitly synthesize
-        // missing ancestor directories like `/mnt` and `/mnt/foo`.
         let virtual_dir_allocator = InodeAllocator::for_device(VIRTUAL_DIR_DEVICE_ID);
         let mut virtual_dirs = vec![];
         for mount_path in paths {
@@ -153,7 +132,6 @@ impl ComposerBuilder {
             }
         }
 
-        // TODO(jayb): Validate mounted backend device IDs once backends expose that cheaply.
         Ok(Composer {
             mounts,
             virtual_dirs,
@@ -192,10 +170,6 @@ impl Composer {
         MountRelation::of(&self.mounts, path)
     }
 
-    /// This function exists primarily to simplify + mark implementations of mutating operations
-    /// where the mutation semantics of exact mount points have not been fully figured out. This is
-    /// equivalnet to `Ok(path + [name])`, but errors out if anything is either a mount point or an
-    /// ancestor of a mount point.
     fn checked_child_path<E>(
         &self,
         path: Vec<String>,
@@ -204,13 +178,11 @@ impl Composer {
     ) -> Result<Vec<String>, E> {
         let path = append_components(path, &[name]);
         if self.mount_relation(&path) != MountRelation::Unrelated {
-            // TODO(jayb): Define mutation semantics for exact mount points.
             return Err(error);
         }
         Ok(path)
     }
 
-    /// Returns child names from mount paths only; mounted backend contents are not inspected.
     fn immediate_mount_children(&self, path: &[String]) -> Vec<String> {
         let mut children = vec![];
         for mount in &self.mounts {
@@ -230,7 +202,6 @@ impl Composer {
             .map(|name| DirEntry {
                 name,
                 file_type: FileType::Directory,
-                // TODO(jayb): set up proper inode info for these
                 ino_info: None,
             })
             .collect()
@@ -275,7 +246,6 @@ impl Composer {
         FileStatus {
             nlink: 1,
             file_type: FileType::Directory,
-            // rwxr-xr-x for virtual dirs
             mode: Mode::RWXU | Mode::RGRP | Mode::XGRP | Mode::ROTH | Mode::XOTH,
             size: super::DEFAULT_DIRECTORY_SIZE,
             owner: UserInfo::ROOT,
@@ -286,7 +256,6 @@ impl Composer {
         }
     }
 
-    /// Returns how many components can be walked before reaching another mount boundary.
     fn mounted_walk_prefix_len(&self, path: &[String], components: &[&str]) -> usize {
         let mut next_path = path.to_vec();
         for (idx, component) in components.iter().enumerate() {
@@ -299,7 +268,6 @@ impl Composer {
     }
 }
 
-/// Borrowed directory handle in a composed filesystem namespace.
 pub struct ComposerWalkingDirHandle<'a> {
     inner: ComposerWalkingDirHandleInner<'a>,
 }
@@ -321,13 +289,11 @@ impl<'a> From<ComposerWalkingDirHandleInner<'a>> for ComposerWalkingDirHandle<'a
     }
 }
 
-/// File handle in a composed filesystem namespace.
 pub struct ComposerFileHandle {
     mount_index: usize,
     handle: FileHandle,
 }
 
-/// Owned directory handle in a composed filesystem namespace.
 pub struct ComposerDirHandle {
     inner: ComposerDirHandleInner,
 }
@@ -492,9 +458,6 @@ impl Backend for Composer {
                             Err(error) => return Err(error),
                         }
                     } else {
-                        // TODO(jayb): Decide whether future backends need absolute-ish namespace
-                        // views instead of this mount-root-relative suffix view. POSIX `..` across
-                        // mount roots is also deferred; the resolver normalizes it before walking.
                         let prefix_len = self.mounted_walk_prefix_len(&path, &components[index..]);
                         assert!(prefix_len > 0);
                         let outcome = self.mounts[mount_index]
@@ -630,12 +593,7 @@ impl Backend for Composer {
     ) -> Result<Option<String>, OpenError> {
         let dir = dir.into_typed::<Self>();
         match dir.inner {
-            // A virtual directory is a pure mount-point placeholder with no real backend entries
-            // of its own; nothing there can be a symlink.
             ComposerWalkingDirHandleInner::Virtual { path } => {
-                // Only the mount points themselves exist under a virtual directory; any other
-                // name is absent (`ENOENT`), which a layered caller must be able to tell apart
-                // from "exists but is not a symlink" (`EINVAL`) so it can consult the next layer.
                 if self
                     .immediate_mount_children(&path)
                     .iter()
@@ -652,10 +610,6 @@ impl Backend for Composer {
                 handle,
             } => {
                 let child_path = append_components(path, &[name]);
-                // A read-only lookup must NOT use `checked_child_path`, which also rejects an
-                // exact mount point: `read_link_at("/dev", "dri")` with `/dev/dri` mounted names a
-                // real directory and must answer "not a symlink", never ENOENT. See gm mutable
-                // `composer-readlinkat-exact-mount-not-enoent`.
                 if self.mount_relation(&child_path) == MountRelation::AncestorOfMount {
                     return Ok(None);
                 }
@@ -707,8 +661,6 @@ impl Backend for Composer {
             .truncate(&h.handle, length)
     }
 
-    /// Answered by whichever mount owns `path`: the deepest mount whose path is a prefix of it,
-    /// which is the same mount [`Self::write`] would reach for an open handle on that path.
     fn services_own_writes(&self, path: &str) -> bool {
         let components: Vec<String> = path
             .split('/')

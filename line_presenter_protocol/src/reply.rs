@@ -1,11 +1,3 @@
-// Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
-
-//! Reply grammar, `docs/presenter-process-design.md` section 3.1/3.2. First token is `ok` or
-//! `err`; an `err` reply's second token is a short machine-stable error code, remaining tokens a
-//! human-readable detail. Some replies (`ps`, `strace dump`) are followed by `n` additional plain
-//! text lines, per each command's own description -- [`MultiLine`] carries those.
-
 use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,10 +37,6 @@ impl fmt::Display for ErrorCode {
     }
 }
 
-/// One reply: either the single `ok`/`err ...` line most commands produce, or that line plus a
-/// fixed number of unstructured follow-up text lines (`ps`, `strace dump`) -- the count is always
-/// stated in the first line (`ok <n>`) so a reader knows exactly how many more lines to pull off
-/// the connection before the next reply/command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reply {
     Ok,
@@ -71,11 +59,6 @@ impl Reply {
         Self::OkTokens(tokens)
     }
 
-    /// Renders this reply as the sequence of lines to write to the pipe, in order: the header
-    /// line first, then (for [`Self::OkLines`]) each follow-up line, with the header itself
-    /// already carrying the follow-up count as its last-or-only numeric token per each command's
-    /// own grammar (callers build that count into the tokens they pass to
-    /// [`Self::ok_tokens`]/construct [`Self::OkLines`] with).
     #[must_use]
     pub fn to_lines(&self) -> Vec<String> {
         match self {
@@ -104,14 +87,6 @@ impl Reply {
         }
     }
 
-    /// Parses a header line (`ok ...` / `err ...`) into its status and raw token list. Does not
-    /// consume any follow-up lines -- callers that expect a multi-line reply (`ps`, `strace dump`)
-    /// read `n` from the first token and pull that many more lines themselves via
-    /// [`crate::pipe::LineReader`].
-    ///
-    /// # Errors
-    ///
-    /// Returns an error string if `line` starts with neither `ok` nor `err`.
     pub fn parse_header(line: &str) -> Result<ReplyHeader, String> {
         let mut tokens = line.split_whitespace();
         match tokens.next() {
@@ -135,7 +110,6 @@ pub enum ReplyHeader {
     Err { code: ErrorCode, detail: String },
 }
 
-/// `presenter?`'s reply payload -- `ok none` / `ok hidden` / `ok visible`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PresenterState {
     None,
@@ -164,9 +138,6 @@ impl PresenterState {
     }
 }
 
-/// `scanout`'s reply payload, decoded from an `ok`
-/// `<pixel_section_handle> <header_section_handle> <w> <h> <pitch> <format> <offset> <seq>` line.
-/// Both handle fields are numeric values valid ONLY in the caller's own process (section 2.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScanoutReply {
     pub pixel_section_handle: u64,

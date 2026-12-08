@@ -1,13 +1,3 @@
-// Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
-
-//! Public logging and span macros.
-//!
-//! All macros support two forms:
-//! - Simple message: `info!("message")`
-//! - Key-value pairs with message: `info!(key:? = value; "message")`
-
-/// Log at the specified level.
 #[macro_export]
 macro_rules! log {
     ($level:expr, $($key:ident $(:$cap:tt)? $(= $value:expr)?),+ ; $msg:literal) => {
@@ -18,7 +8,6 @@ macro_rules! log {
     };
 }
 
-/// Create a span at the specified level. Returns a guard that exits the span when dropped.
 #[macro_export]
 macro_rules! span {
     ($level:expr, $name:expr, $($key:ident $(:$cap:tt)? $(= $value:expr)?),+) => {
@@ -29,7 +18,6 @@ macro_rules! span {
     };
 }
 
-/// Helper macro to work around the inability to use `$` in nested macro definitions.
 macro_rules! with_dollar_sign {
     ($($body:tt)*) => {
         macro_rules! __with_dollar_sign { $($body)* }

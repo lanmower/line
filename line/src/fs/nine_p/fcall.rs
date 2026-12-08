@@ -1,46 +1,23 @@
-// Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
-
-//! 9P2000.L protocol message definitions and encoding/decoding
-//!
-//! This module implements the 9P2000.L protocol used for network filesystem access.
-//! See <https://9p.io/sys/man/5/intro> and <https://github.com/chaos/diod/blob/master/protocol.md>
-
 use super::transport;
 use alloc::{borrow::Cow, vec::Vec};
 use bitflags::bitflags;
 use zerocopy::{FromBytes as _, IntoBytes as _};
 
-/// File identifier type
 pub(super) type Fid = u32;
 
-/// Special tag which `Tversion`/`Rversion` must use as `tag`
 pub(super) const NOTAG: u16 = !0;
 
-/// Special value which `Tattach` with no auth must use as `afid`
-///
-/// If the client does not wish to authenticate the connection, or knows that authentication is
-/// not required, the afid field in the attach message should be set to `NOFID`
 pub(super) const NOFID: u32 = !0;
 
-/// Special uid which `Tauth`/`Tattach` use as `n_uname` to indicate no uid is specified
 pub(super) const NONUNAME: u32 = !0;
 
-/// Room for `Twrite`/`Rread` header
-///
-/// size\[4\] Tread/Twrite\[2\] tag\[2\] fid\[4\] offset\[8\] count\[4\]
 pub(super) const IOHDRSZ: u32 = 24;
 
-/// Room for readdir header
 pub(super) const READDIRHDRSZ: u32 = 24;
 
-/// Maximum elements in a single walk.
 pub(super) const MAXWELEM: usize = 13;
 
-/// Generates a struct definition along with `encode_to` and `decode_from` methods
-/// for automatic 9P wire-format serialization.
 macro_rules! Serializer {
-    // ── Struct definition ─────────────
     (
         $(#[$meta:meta])*
         $vis:vis struct $name:ident $(<$lt:lifetime>)? {
@@ -74,12 +51,9 @@ macro_rules! Serializer {
         }
     };
 
-    // ── Helper: FcallDecoder type with optional lifetime ─────────────────────
     (@decoder_ty $lt:lifetime) => { FcallDecoder<$lt> };
     (@decoder_ty) => { FcallDecoder<'_> };
 
-    // ── Encode dispatch ──────────────────────────────────────────────────────
-    // Types with unique wire-format helpers:
     (@encode $w:ident, $val:expr, FcallStr $(<$lt:lifetime>)?) => {
         encode_str($w, &$val)?;
     };
@@ -92,18 +66,14 @@ macro_rules! Serializer {
     (@encode $w:ident, $val:expr, DataBuf $(<$lt:lifetime>)?) => {
         encode_data_buf($w, &$val)?;
     };
-    // Primitives — encoded as little-endian:
     (@encode $w:ident, $val:expr, u8) => { encode_le($w, $val)?; };
     (@encode $w:ident, $val:expr, u16) => { encode_le($w, $val)?; };
     (@encode $w:ident, $val:expr, u32) => { encode_le($w, $val)?; };
     (@encode $w:ident, $val:expr, u64) => { encode_le($w, $val)?; };
-    // Everything else (Serializer! structs, bitflags, DirEntryData) — has encode_to:
     (@encode $w:ident, $val:expr, $ty:tt $(<$lt:lifetime>)?) => {
         $val.encode_to($w)?;
     };
 
-    // ── Decode dispatch ──────────────────────────────────────────────────────
-    // Types with unique wire-format helpers:
     (@decode $d:ident, FcallStr $(<$lt:lifetime>)?) => {
         $d.decode_str()?
     };
@@ -116,22 +86,16 @@ macro_rules! Serializer {
     (@decode $d:ident, DataBuf $(<$lt:lifetime>)?) => {
         $d.decode_data_buf()?
     };
-    // Primitives — decoded from little-endian:
     (@decode $d:ident, u8) => { $d.decode_le::<u8>()? };
     (@decode $d:ident, u16) => { $d.decode_le::<u16>()? };
     (@decode $d:ident, u32) => { $d.decode_le::<u32>()? };
     (@decode $d:ident, u64) => { $d.decode_le::<u64>()? };
-    // Everything else (Serializer! structs, bitflags, DirEntryData) — has decode_from:
     (@decode $d:ident, $ty:tt $(<$lt:lifetime>)?) => {
         $ty::decode_from($d)?
     };
 }
 
 bitflags! {
-    /// Flags passed to Tlopen.
-    ///
-    /// Same as Linux's open flags.
-    /// https://elixir.bootlin.com/linux/v6.12/source/include/net/9p/9p.h#L263
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(super) struct LOpenFlags: u32 {
         const O_RDONLY    = 0;
@@ -157,7 +121,6 @@ bitflags! {
 }
 
 bitflags! {
-    /// File lock type, Flock.typ
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(super) struct LockType: u8 {
         const RDLOCK    = 0;
@@ -167,18 +130,14 @@ bitflags! {
 }
 
 bitflags! {
-    /// File lock flags, Flock.flags
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(super) struct LockFlag: u32 {
-        /// Blocking request
         const BLOCK     = 1;
-        /// Reserved for future use
         const RECLAIM   = 2;
     }
 }
 
 bitflags! {
-    /// File lock status
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(super) struct LockStatus: u8 {
         const SUCCESS   = 0;
@@ -189,40 +148,21 @@ bitflags! {
 }
 
 bitflags! {
-    /// Bits in Qid.typ
-    ///
-    /// QidType can be constructed from std::fs::FileType via From trait
-    ///
-    /// # Protocol
-    /// 9P2000/9P2000.L
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub(super) struct QidType: u8 {
-        /// Type bit for directories
         const DIR       = 0x80;
-        /// Type bit for append only files
         const APPEND    = 0x40;
-        /// Type bit for exclusive use files
         const EXCL      = 0x20;
-        /// Type bit for mounted channel
         const MOUNT     = 0x10;
-        /// Type bit for authentication file
         const AUTH      = 0x08;
-        /// Type bit for not-backed-up file
         const TMP       = 0x04;
-        /// Type bits for symbolic links (9P2000.u)
         const SYMLINK   = 0x02;
-        /// Type bits for hard-link (9P2000.u)
         const LINK      = 0x01;
-        /// Plain file
         const FILE      = 0x00;
     }
 }
 
 bitflags! {
-    /// Bits in `mask` and `valid` of `Tgetattr` and `Rgetattr`.
-    ///
-    /// # Protocol
-    /// 9P2000.L
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(super) struct GetattrMask: u64 {
         const MODE          = 0x00000001;
@@ -241,21 +181,12 @@ bitflags! {
         const GEN           = 0x00001000;
         const DATA_VERSION  = 0x00002000;
 
-        /// Mask for fields up to BLOCKS
         const BASIC         = 0x000007ff;
-        /// Mask for All fields above
         const ALL           = 0x00003fff;
     }
 }
 
 bitflags! {
-    /// Bits in `mask` of `Tsetattr`.
-    ///
-    /// If a time bit is set without the corresponding SET bit, the current
-    /// system time on the server is used instead of the value sent in the request.
-    ///
-    /// # Protocol
-    /// 9P2000.L
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(super) struct SetattrMask: u32 {
         const MODE      = 0x00000001;
@@ -270,16 +201,12 @@ bitflags! {
     }
 }
 
-/// String type used in 9P protocol messages
 pub(super) type FcallStr<'a> = Cow<'a, [u8]>;
 
-/// Type aliases for complex generic types used as `Serializer!` fields.
 type VecFcallStr<'a> = Vec<FcallStr<'a>>;
 type VecQid = Vec<Qid>;
 type DataBuf<'a> = Cow<'a, [u8]>;
 
-/// Generates `encode_to` and `decode_from` methods for bitflags types so they
-/// participate in the `Serializer!` fallback dispatch.
 macro_rules! impl_bitflags_serializer {
     ($($name:ident),* $(,)?) => {
         $(
@@ -306,14 +233,12 @@ impl_bitflags_serializer! {
     QidType,
 }
 
-/// Directory entry data container
 #[derive(Clone, Debug)]
 pub(super) struct DirEntryData<'a> {
     pub(super) data: Vec<DirEntry<'a>>,
 }
 
 impl<'a> DirEntryData<'a> {
-    /// Calculate the total size of all entries
     fn size(&self) -> u64 {
         self.data.iter().fold(0, |a, e| a + e.size())
     }
@@ -347,10 +272,8 @@ impl<'a> DirEntryData<'a> {
 }
 
 crate::utilities::macros::repr_enum! {
-    /// 9P message types
     #[derive(Copy, Clone, Debug)]
     enum FcallType: u8, from_u8 {
-        // 9P2000.L
         Rlerror = 7,
         Tstatfs = 8,
         Rstatfs = 9,
@@ -391,7 +314,6 @@ crate::utilities::macros::repr_enum! {
         Tunlinkat = 76,
         Runlinkat = 77,
 
-        // 9P2000
         Tversion = 100,
         Rversion = 101,
         Tauth = 102,
@@ -414,7 +336,6 @@ crate::utilities::macros::repr_enum! {
 }
 
 Serializer! {
-    /// Unique identifier for a file
     #[derive(Clone, Debug, Copy)]
     pub(super) struct Qid {
         pub(super) typ: QidType,
@@ -424,7 +345,6 @@ Serializer! {
 }
 
 Serializer! {
-    /// File system statistics
     #[derive(Clone, Debug, Copy)]
     struct Statfs {
         typ: u32,
@@ -440,7 +360,6 @@ Serializer! {
 }
 
 Serializer! {
-    /// Time structure
     #[derive(Clone, Debug, Copy, Default)]
     pub(super) struct Time {
         pub(super) sec: u64,
@@ -449,7 +368,6 @@ Serializer! {
 }
 
 Serializer! {
-    /// File attributes
     #[derive(Clone, Debug, Copy)]
     pub(super) struct Stat {
         pub(super) mode: u32,
@@ -470,7 +388,6 @@ Serializer! {
 }
 
 Serializer! {
-    /// Set file attributes
     #[derive(Clone, Debug, Copy, Default)]
     pub(super) struct SetAttr {
         pub(super) mode: u32,
@@ -483,7 +400,6 @@ Serializer! {
 }
 
 Serializer! {
-    /// Directory entry
     #[derive(Clone, Debug)]
     pub(super) struct DirEntry<'a> {
         pub(super) qid: Qid,
@@ -494,7 +410,6 @@ Serializer! {
 }
 
 impl DirEntry<'_> {
-    /// Create an owned copy of this directory entry.
     pub(super) fn into_owned(self) -> DirEntry<'static> {
         DirEntry {
             qid: self.qid,
@@ -504,14 +419,12 @@ impl DirEntry<'_> {
         }
     }
 
-    /// Calculate the size of this entry when encoded
     fn size(&self) -> u64 {
         (13 + 8 + 1 + 2 + self.name.len()) as u64
     }
 }
 
 Serializer! {
-    /// File lock request
     #[derive(Clone, Debug)]
     pub(super) struct Flock<'a> {
         typ: LockType,
@@ -524,7 +437,6 @@ Serializer! {
 }
 
 Serializer! {
-    /// Get lock request
     #[derive(Clone, Debug)]
     struct Getlock<'a> {
         typ: LockType,
@@ -535,12 +447,7 @@ Serializer! {
     }
 }
 
-// ============================================================================
-// Response/Request structures
-// ============================================================================
-
 Serializer! {
-    /// Error response
     #[derive(Clone, Debug)]
     pub(super) struct Rlerror {
         pub(super) ecode: u32,
@@ -554,7 +461,6 @@ impl core::fmt::Display for Rlerror {
 }
 
 Serializer! {
-    /// Attach request
     #[derive(Clone, Debug)]
     pub(super) struct Tattach<'a> {
         pub(super) fid: u32,
@@ -566,7 +472,6 @@ Serializer! {
 }
 
 Serializer! {
-    /// Attach response
     #[derive(Clone, Debug)]
     pub(super) struct Rattach {
         pub(super) qid: Qid,
@@ -574,7 +479,6 @@ Serializer! {
 }
 
 Serializer! {
-    /// Statfs request
     #[derive(Clone, Debug)]
     pub(super) struct Tstatfs {
         fid: u32,
@@ -582,7 +486,6 @@ Serializer! {
 }
 
 Serializer! {
-    /// Statfs response
     #[derive(Clone, Debug)]
     pub(super) struct Rstatfs {
         statfs: Statfs,
@@ -590,7 +493,6 @@ Serializer! {
 }
 
 Serializer! {
-    /// Open request
     #[derive(Clone, Debug)]
     pub(super) struct Tlopen {
         pub(super) fid: u32,
@@ -599,7 +501,6 @@ Serializer! {
 }
 
 Serializer! {
-    /// Open response
     #[derive(Clone, Debug)]
     pub(super) struct Rlopen {
         pub(super) qid: Qid,
@@ -608,7 +509,6 @@ Serializer! {
 }
 
 Serializer! {
-    /// Create request
     #[derive(Clone, Debug)]
     pub(super) struct Tlcreate<'a> {
         pub(super) fid: u32,
@@ -620,7 +520,6 @@ Serializer! {
 }
 
 Serializer! {
-    /// Create response
     #[derive(Clone, Debug)]
     pub(super) struct Rlcreate {
         pub(super) qid: Qid,
@@ -629,7 +528,6 @@ Serializer! {
 }
 
 Serializer! {
-    /// Symlink request
     #[derive(Clone, Debug)]
     pub(super) struct Tsymlink<'a> {
         fid: u32,
@@ -640,7 +538,6 @@ Serializer! {
 }
 
 Serializer! {
-    /// Symlink response
     #[derive(Clone, Debug)]
     pub(super) struct Rsymlink {
         qid: Qid,
@@ -648,7 +545,6 @@ Serializer! {
 }
 
 Serializer! {
-    /// Mknod request
     #[derive(Clone, Debug)]
     pub(super) struct Tmknod<'a> {
         dfid: u32,
@@ -661,7 +557,6 @@ Serializer! {
 }
 
 Serializer! {
-    /// Mknod response
     #[derive(Clone, Debug)]
     pub(super) struct Rmknod {
         qid: Qid,
@@ -669,7 +564,6 @@ Serializer! {
 }
 
 Serializer! {
-    /// Rename request
     #[derive(Clone, Debug)]
     pub(super) struct Trename<'a> {
         pub(super) fid: u32,
@@ -679,13 +573,11 @@ Serializer! {
 }
 
 Serializer! {
-    /// Rename response
     #[derive(Clone, Debug)]
     pub(super) struct Rrename {}
 }
 
 Serializer! {
-    /// Readlink request
     #[derive(Clone, Debug)]
     pub(super) struct Treadlink {
         fid: u32,
@@ -693,7 +585,6 @@ Serializer! {
 }
 
 Serializer! {
-    /// Readlink response
     #[derive(Clone, Debug)]
     pub(super) struct Rreadlink<'a> {
         target: FcallStr<'a>,
@@ -701,7 +592,6 @@ Serializer! {
 }
 
 Serializer! {
-    /// Getattr request
     #[derive(Clone, Debug)]
     pub(super) struct Tgetattr {
         pub(super) fid: u32,
@@ -710,7 +600,6 @@ Serializer! {
 }
 
 Serializer! {
-    /// Getattr response
     #[derive(Clone, Debug)]
     pub(super) struct Rgetattr {
         pub(super) valid: GetattrMask,
@@ -720,7 +609,6 @@ Serializer! {
 }
 
 Serializer! {
-    /// Setattr request
     #[derive(Clone, Debug)]
     pub(super) struct Tsetattr {
         pub(super) fid: u32,
@@ -730,13 +618,11 @@ Serializer! {
 }
 
 Serializer! {
-    /// Setattr response
     #[derive(Clone, Debug)]
     pub(super) struct Rsetattr {}
 }
 
 Serializer! {
-    /// Xattr walk request
     #[derive(Clone, Debug)]
     pub(super) struct Txattrwalk<'a> {
         fid: u32,
@@ -746,7 +632,6 @@ Serializer! {
 }
 
 Serializer! {
-    /// Xattr walk response
     #[derive(Clone, Debug)]
     pub(super) struct Rxattrwalk {
         size: u64,
@@ -754,7 +639,6 @@ Serializer! {
 }
 
 Serializer! {
-    /// Xattr create request
     #[derive(Clone, Debug)]
     pub(super) struct Txattrcreate<'a> {
         fid: u32,
@@ -765,13 +649,11 @@ Serializer! {
 }
 
 Serializer! {
-    /// Xattr create response
     #[derive(Clone, Debug)]
     pub(super) struct Rxattrcreate {}
 }
 
 Serializer! {
-    /// Readdir request
     #[derive(Clone, Debug)]
     pub(super) struct Treaddir {
         pub(super) fid: u32,
@@ -781,7 +663,6 @@ Serializer! {
 }
 
 Serializer! {
-    /// Readdir response
     #[derive(Clone, Debug)]
     pub(super) struct Rreaddir<'a> {
         pub(super) data: DirEntryData<'a>,
@@ -789,7 +670,6 @@ Serializer! {
 }
 
 Serializer! {
-    /// Fsync request
     #[derive(Clone, Debug)]
     pub(super) struct Tfsync {
         pub(super) fid: u32,
@@ -798,13 +678,11 @@ Serializer! {
 }
 
 Serializer! {
-    /// Fsync response
     #[derive(Clone, Debug)]
     pub(super) struct Rfsync {}
 }
 
 Serializer! {
-    /// Lock request
     #[derive(Clone, Debug)]
     pub(super) struct Tlock<'a> {
         fid: u32,
@@ -813,7 +691,6 @@ Serializer! {
 }
 
 Serializer! {
-    /// Lock response
     #[derive(Clone, Debug)]
     pub(super) struct Rlock {
         status: LockStatus,
@@ -821,7 +698,6 @@ Serializer! {
 }
 
 Serializer! {
-    /// Getlock request
     #[derive(Clone, Debug)]
     pub(super) struct Tgetlock<'a> {
         fid: u32,
@@ -830,7 +706,6 @@ Serializer! {
 }
 
 Serializer! {
-    /// Getlock response
     #[derive(Clone, Debug)]
     pub(super) struct Rgetlock<'a> {
         flock: Getlock<'a>,
@@ -838,7 +713,6 @@ Serializer! {
 }
 
 Serializer! {
-    /// Link request
     #[derive(Clone, Debug)]
     pub(super) struct Tlink<'a> {
         dfid: u32,
@@ -848,13 +722,11 @@ Serializer! {
 }
 
 Serializer! {
-    /// Link response
     #[derive(Clone, Debug)]
     pub(super) struct Rlink {}
 }
 
 Serializer! {
-    /// Mkdir request
     #[derive(Clone, Debug)]
     pub(super) struct Tmkdir<'a> {
         pub(super) dfid: u32,
@@ -865,7 +737,6 @@ Serializer! {
 }
 
 Serializer! {
-    /// Mkdir response
     #[derive(Clone, Debug)]
     pub(super) struct Rmkdir {
         pub(super) qid: Qid,
@@ -873,7 +744,6 @@ Serializer! {
 }
 
 Serializer! {
-    /// Renameat request
     #[derive(Clone, Debug)]
     pub(super) struct Trenameat<'a> {
         olddfid: u32,
@@ -884,13 +754,11 @@ Serializer! {
 }
 
 Serializer! {
-    /// Renameat response
     #[derive(Clone, Debug)]
     pub(super) struct Rrenameat {}
 }
 
 Serializer! {
-    /// Unlinkat request
     #[derive(Clone, Debug)]
     pub(super) struct Tunlinkat<'a> {
         pub(super) dfid: u32,
@@ -900,13 +768,11 @@ Serializer! {
 }
 
 Serializer! {
-    /// Unlinkat response
     #[derive(Clone, Debug)]
     pub(super) struct Runlinkat {}
 }
 
 Serializer! {
-    /// Auth request
     #[derive(Clone, Debug)]
     pub(super) struct Tauth<'a> {
         afid: u32,
@@ -917,7 +783,6 @@ Serializer! {
 }
 
 Serializer! {
-    /// Auth response
     #[derive(Clone, Debug)]
     pub(super) struct Rauth {
         aqid: Qid,
@@ -925,7 +790,6 @@ Serializer! {
 }
 
 Serializer! {
-    /// Version request
     #[derive(Clone, Debug)]
     pub(super) struct Tversion<'a> {
         pub(super) msize: u32,
@@ -934,7 +798,6 @@ Serializer! {
 }
 
 Serializer! {
-    /// Version response
     #[derive(Clone, Debug)]
     pub(super) struct Rversion<'a> {
         pub(super) msize: u32,
@@ -943,7 +806,6 @@ Serializer! {
 }
 
 Serializer! {
-    /// Flush request
     #[derive(Clone, Debug)]
     pub(super) struct Tflush {
         oldtag: u16,
@@ -951,13 +813,11 @@ Serializer! {
 }
 
 Serializer! {
-    /// Flush response
     #[derive(Clone, Debug)]
     pub(super) struct Rflush {}
 }
 
 Serializer! {
-    /// Walk request
     #[derive(Clone, Debug)]
     pub(super) struct Twalk<'a> {
         pub(super) fid: u32,
@@ -967,7 +827,6 @@ Serializer! {
 }
 
 Serializer! {
-    /// Walk response
     #[derive(Clone, Debug)]
     pub(super) struct Rwalk {
         pub(super) wqids: VecQid,
@@ -975,7 +834,6 @@ Serializer! {
 }
 
 Serializer! {
-    /// Read request
     #[derive(Clone, Debug)]
     pub(super) struct Tread {
         pub(super) fid: u32,
@@ -985,7 +843,6 @@ Serializer! {
 }
 
 Serializer! {
-    /// Read response
     #[derive(Clone, Debug)]
     pub(super) struct Rread<'a> {
         pub(super) data: DataBuf<'a>,
@@ -993,7 +850,6 @@ Serializer! {
 }
 
 Serializer! {
-    /// Write request
     #[derive(Clone, Debug)]
     pub(super) struct Twrite<'a> {
         pub(super) fid: u32,
@@ -1003,7 +859,6 @@ Serializer! {
 }
 
 Serializer! {
-    /// Write response
     #[derive(Clone, Debug)]
     pub(super) struct Rwrite {
         pub(super) count: u32,
@@ -1011,7 +866,6 @@ Serializer! {
 }
 
 Serializer! {
-    /// Clunk request
     #[derive(Clone, Debug)]
     pub(super) struct Tclunk {
         pub(super) fid: u32,
@@ -1019,13 +873,11 @@ Serializer! {
 }
 
 Serializer! {
-    /// Clunk response
     #[derive(Clone, Debug)]
     pub(super) struct Rclunk {}
 }
 
 Serializer! {
-    /// Remove request
     #[derive(Clone, Debug)]
     pub(super) struct Tremove {
         pub(super) fid: u32,
@@ -1033,22 +885,12 @@ Serializer! {
 }
 
 Serializer! {
-    /// Remove response
     #[derive(Clone, Debug)]
     pub(super) struct Rremove {}
 }
 
-// ============================================================================
-// Fcall enum, conversions, and dispatch
-// ============================================================================
-
-/// Central dispatch macro: defines the `Fcall` enum, `From` impls, `encode_fcall`,
-/// and `FcallDecoder::decode_message` from a single canonical list of message types.
-///
-/// This ensures all dispatch sites stay in sync automatically.
 macro_rules! fcall_types {
     ($($name:ident $(<$lt:lifetime>)?),* $(,)?) => {
-        /// 9P protocol message
         #[derive(Clone, Debug)]
         pub(super) enum Fcall<'a> {
             $($name($name $(<$lt>)?),)*
@@ -1151,38 +993,27 @@ fcall_types! {
     Rremove,
 }
 
-/// Tagged 9P message
-///
-/// Every 9P message carries a `tag` chosen by the client to match requests
-/// with their responses. The special value [`NOTAG`] is reserved for
-/// `Tversion`/`Rversion` messages.
 #[derive(Clone, Debug)]
 pub(super) struct TaggedFcall<'a> {
-    /// Unique identifier chosen by the client to correlate a request with its response.
     pub(super) tag: u16,
-    /// The 9P message payload.
     pub(super) fcall: Fcall<'a>,
 }
 
 impl<'a> TaggedFcall<'a> {
-    /// Encode the message to a buffer
     pub(super) fn encode_to_buf(self, buf: &mut Vec<u8>) -> Result<(), transport::WriteError> {
         let TaggedFcall { tag, fcall } = self;
 
         buf.clear();
-        buf.resize(4, 0); // Reserve space for size
+        buf.resize(4, 0);
 
-        // Encode the message directly to the buffer (appending after the size field)
         encode_fcall(buf, tag, fcall)?;
 
-        // Write the size at the beginning
         let size = u32::try_from(buf.len()).map_err(|_| transport::WriteError)?;
         buf[0..4].copy_from_slice(&size.to_le_bytes());
 
         Ok(())
     }
 
-    /// Decode a message from a buffer
     pub(super) fn decode(buf: &'a [u8]) -> Result<TaggedFcall<'a>, super::Error> {
         if buf.len() < 7 {
             return Err(super::Error::InvalidResponse);
@@ -1197,16 +1028,6 @@ impl<'a> TaggedFcall<'a> {
     }
 }
 
-// ============================================================================
-// Little-endian wire encoding
-// ============================================================================
-
-/// Trait for encoding/decoding types in little-endian wire format.
-///
-/// Primitive conversion must route through `zerocopy::byteorder`'s `little_endian` wrappers, never
-/// hand-rolled `to_le_bytes`/`from_le_bytes`. `FcallDecoder`'s streaming byte-slice cursor must
-/// stay: 9P's length-prefixed strings/vectors need it, and a fixed-layout `#[derive(FromBytes)]`
-/// struct cannot express them. See gm mutable fs-ninep-lewire-zerocopy-not-handrolled.
 trait LeWire: Sized + Copy {
     const SIZE: usize;
     fn write_le<W: transport::Write>(self, w: &mut W) -> Result<(), transport::WriteError>;
@@ -1231,8 +1052,6 @@ macro_rules! impl_le_wire {
     };
 }
 
-// u8 has no endianness to speak of; `zerocopy::byteorder` has no U8 type for exactly that
-// reason, so it keeps its own direct (and already byte-order-correct-by-construction) impl.
 impl LeWire for u8 {
     const SIZE: usize = 1;
 
@@ -1251,11 +1070,6 @@ impl_le_wire!(
     (u64, zerocopy::byteorder::little_endian::U64),
 );
 
-// ============================================================================
-// Encoding functions
-// ============================================================================
-
-/// Encode a primitive integer in little-endian format to the writer.
 fn encode_le<W: transport::Write>(w: &mut W, v: impl LeWire) -> Result<(), transport::WriteError> {
     v.write_le(w)
 }
@@ -1303,10 +1117,6 @@ fn encode_vec_qid<W: transport::Write>(w: &mut W, v: &[Qid]) -> Result<(), trans
     }
     Ok(())
 }
-
-// ============================================================================
-// Decoding
-// ============================================================================
 
 struct FcallDecoder<'b> {
     buf: &'b [u8],
@@ -1359,7 +1169,6 @@ impl<'b> FcallDecoder<'b> {
         Ok(v)
     }
 
-    /// Decode a primitive integer from the buffer in little-endian format.
     fn decode_le<T: LeWire>(&mut self) -> Result<T, super::Error> {
         if self.buf.len() >= T::SIZE {
             let v = T::read_le(&self.buf[..T::SIZE]).ok_or(super::Error::InvalidResponse)?;

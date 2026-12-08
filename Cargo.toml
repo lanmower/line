@@ -29,9 +29,6 @@ default-members = [
     "line_util_log_macros",
 ]
 
-# Introduce all the pedantic clippy lints and remove ones I (jayb) think are
-# pushing it too far; this way we get something even further than default clippy
-# but not _too_ ridiculous.
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
 unreadable_literal = "allow"

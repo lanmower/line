@@ -1,14 +1,3 @@
-// Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
-
-//! Hands an idle host process's physical pages back to Windows.
-//!
-//! A desktop session is dozens of host processes, most of them asleep (daemons, panels, idle
-//! terminals). Their private pages stay in each working set until Windows is short of memory, and
-//! by then the whole machine is already thrashing. Emptying the working set of a process that
-//! burned almost no CPU lets the pages move to the standby/modified lists at once, so they count
-//! as available memory and come back with a cheap soft fault if the process wakes up again.
-
 use std::sync::Once;
 use std::time::Duration;
 
@@ -31,7 +20,6 @@ fn cpu_units() -> u64 {
         dwHighDateTime: 0,
     };
     let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
-    // SAFETY: querying the calling process's own times.
     unsafe {
         GetProcessTimes(
             GetCurrentProcess(),
@@ -55,15 +43,11 @@ fn working_set_bytes() -> usize {
     {
         counters.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
     }
-    // SAFETY: `counters` is a valid, correctly sized out structure.
     unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &raw mut counters, counters.cb) };
     counters.WorkingSetSize
 }
 
 pub(crate) fn start() {
-    if std::env::var_os("LINE_IDLE_TRIM").is_some_and(|value| value == "0") {
-        return;
-    }
     START.call_once(|| {
         let _ = std::thread::Builder::new()
             .name("line-idle-trim".to_owned())
@@ -78,15 +62,7 @@ pub(crate) fn start() {
                         * FILETIME_UNITS_PER_SECOND
                         * IDLE_CPU_PERCENT_TENTHS
                         / 1000;
-                    if std::env::var_os("LINE_DIAG_IDLE_TRIM").is_some() {
-                        eprintln!(
-                            "[idle_trim] pid={} used={used} budget={budget} ws={}",
-                            std::process::id(),
-                            working_set_bytes()
-                        );
-                    }
                     if used <= budget && working_set_bytes() >= MIN_WORKING_SET_BYTES {
-                        // SAFETY: trimming the calling process's own working set is always valid.
                         unsafe { EmptyWorkingSet(GetCurrentProcess()) };
                         last = cpu_units();
                     }
