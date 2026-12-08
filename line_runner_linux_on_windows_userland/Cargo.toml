@@ -1,0 +1,25 @@
+[package]
+name = "line_runner_linux_on_windows_userland"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.97"
+clap = { version = "4.5.33", features = ["derive"] }
+line = { version = "0.1.0", path = "../line" }
+line_common_linux = { version = "0.1.0", path = "../line_common_linux" }
+line_packager = { version = "0.1.0", path = "../line_packager" }
+line_platform_windows_userland = { version = "0.1.0", path = "../line_platform_windows_userland" }
+line_presenter_protocol = { version = "0.1.0", path = "../line_presenter_protocol" }
+line_shim_linux = { version = "0.1.0", path = "../line_shim_linux", default-features = false }
+line_util_log = { version = "0.1.0", path = "../line_util_log", features = ["backend_tracing"] }
+memmap2 = "0.9.8"
+tar = "0.4.44"
+tracing-subscriber = { version = "0.3.22" }
+windows-sys = { version = "0.60.2", features = [
+    "Win32_Foundation",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+] }
+[lints]
+workspace = true

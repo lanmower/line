@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  format:
+    name: Format check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repo
+        uses: actions/checkout@v6
+
+      - name: Set up Rust
+        run: rustup toolchain install "$(awk -F'"' '/channel/{print $2}' rust-toolchain.toml)" --profile minimal --component rustfmt --no-self-update
+
+      - name: cargo fmt
+        run: cargo fmt --all -- --check
+
+  runner:
+    name: Runner build
+    uses: ./.github/workflows/build-runner.yml

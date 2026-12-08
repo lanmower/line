@@ -1,0 +1,60 @@
+name: Build runner
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -Dwarnings
+
+jobs:
+  build:
+    name: Build, smoke-test and stage the runner
+    runs-on: windows-latest
+    steps:
+      - name: Check out repo
+        uses: actions/checkout@v6
+
+      - name: Verify the image reference is digest-pinned
+        shell: pwsh
+        run: |
+          $ref = (Get-Content dist_tools\webtop-image.ref).Trim()
+          if ($ref -notmatch '^docker\.io/linuxserver/webtop@sha256:[0-9a-f]{64}$') { throw "moving image tag: $ref" }
+
+      - name: Set up Rust
+        shell: bash
+        run: rustup toolchain install "$(awk -F'"' '/channel/{print $2}' rust-toolchain.toml)" --profile minimal --no-self-update
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: build-runner
+
+      - name: Build runner (release, locked)
+        run: cargo build --locked --release -p line_runner_linux_on_windows_userland
+
+      - name: Raw OCI smoke (unmodified layers, no rewriting)
+        shell: pwsh
+        run: |
+          $smokeRef = (Get-Content dist_tools\smoke-image.ref).Trim()
+          $output = & .\target\release\line_runner_linux_on_windows_userland.exe --oci-image $smokeRef /bin/echo raw-oci-smoke-ok
+          if ($LASTEXITCODE -ne 0) { throw "raw OCI smoke exited with $LASTEXITCODE" }
+          if (-not ($output -match 'raw-oci-smoke-ok')) { throw "raw OCI smoke produced no marker: $output" }
+          Write-Host $output
+
+      - name: Stage runner files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force runner-files | Out-Null
+          Copy-Item target\release\line_runner_linux_on_windows_userland.exe, `
+                    dist_tools\webtop-image.ref, dist_tools\run-webtop.ps1, `
+                    dist_tools\run-webtop.cmd, dist_tools\README.md runner-files
+
+      - name: Upload runner files
+        uses: actions/upload-artifact@v4
+        with:
+          name: line-runner
+          path: runner-files
+          if-no-files-found: error
